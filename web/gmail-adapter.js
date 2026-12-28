@@ -76,23 +76,54 @@ function parseFromHeader(raw) {
   return { name: raw.trim(), email: raw.trim() };
 }
 
-function extractPlainBody(payload) {
-  if (!payload) return '';
-  if (payload.mimeType === 'text/plain' && payload.body?.data) {
-    return decodeBase64Url(payload.body.data);
+function decodeHtmlEntities(str) {
+  if (!str || !str.includes('&')) return str || '';
+  const el = document.createElement('textarea');
+  el.innerHTML = str;
+  return el.value;
+}
+
+function stripNonContentHtmlBlocks(html) {
+  if (!html) return '';
+  return html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, '')
+    .trim();
+}
+
+function collectMimeParts(payload, out) {
+  if (!payload) return;
+  const mime = (payload.mimeType || '').toLowerCase();
+  if (mime === 'text/html' && payload.body?.data && !out.html) {
+    out.html = decodeBase64Url(payload.body.data);
+  } else if (mime === 'text/plain' && payload.body?.data && !out.plain) {
+    out.plain = decodeBase64Url(payload.body.data);
   }
   if (Array.isArray(payload.parts)) {
     for (const part of payload.parts) {
-      if (part.mimeType === 'text/plain' && part.body?.data) {
-        return decodeBase64Url(part.body.data);
-      }
-    }
-    for (const part of payload.parts) {
-      const nested = extractPlainBody(part);
-      if (nested) return nested;
+      collectMimeParts(part, out);
     }
   }
-  if (payload.body?.data) return decodeBase64Url(payload.body.data);
+}
+
+function extractMessageBody(payload) {
+  if (!payload) return '';
+  const found = { html: '', plain: '' };
+  collectMimeParts(payload, found);
+  if (found.html) {
+    const cleaned = stripNonContentHtmlBlocks(found.html);
+    if (cleaned) return cleaned;
+  }
+  if (found.plain) return found.plain;
+  if (payload.body?.data) {
+    const raw = decodeBase64Url(payload.body.data);
+    return (payload.mimeType || '').toLowerCase().includes('html')
+      ? stripNonContentHtmlBlocks(raw)
+      : raw;
+  }
   return '';
 }
 
@@ -220,11 +251,17 @@ export async function fetchSentKnownSenders(accessToken, maxResults = 60) {
 }
 
 /**
- * Fetch recent Gmail threads and normalize them into Blood `GmailRawThread` objects.
- * Also returns senders from multi-message / replied threads as known senders.
+ * Fetch Gmail threads matching a Gmail search query and normalize them into Blood `GmailRawThread` objects.
+ * Returns `{ threads, knownSenders, nextPageToken }`.
  */
-export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
-  const listRes = await fetch(`${GMAIL_API_BASE}/threads?maxResults=${maxResults}&q=in:inbox`, {
+async function fetchGmailThreadsByQuery(accessToken, { query, maxResults = 35, pageToken = '' }) {
+  const params = new URLSearchParams({
+    maxResults: String(maxResults),
+    q: query,
+  });
+  if (pageToken) params.set('pageToken', pageToken);
+
+  const listRes = await fetch(`${GMAIL_API_BASE}/threads?${params.toString()}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!listRes.ok) {
@@ -252,7 +289,7 @@ export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
 
       const from = parseFromHeader(getHeader('From'));
       const internalMs = Number(latest.internalDate || Date.now());
-      const body = extractPlainBody(latest.payload) || latest.snippet || '';
+      const body = extractMessageBody(latest.payload) || decodeHtmlEntities(latest.snippet) || '';
       const hasUnsubscribe = Boolean(getHeader('List-Unsubscribe'));
 
       // Aggregate labelIds across all messages in the thread
@@ -270,26 +307,58 @@ export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
         threadKnownSenders.add(from.email.toLowerCase());
       }
 
+      const plainSnippet = decodeHtmlEntities(latest.snippet)
+        || body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+
       return {
         id: `gm-${thread.id}`,
         subject: getHeader('Subject') || '(no subject)',
         from_name: from.name,
         from_email: from.email,
         to_email: getHeader('To') || '',
-        snippet: latest.snippet || body.slice(0, 140),
+        snippet: plainSnippet,
         body,
         has_unsubscribe: hasUnsubscribe,
         internal_date_ms: internalMs,
         time_label: formatRelativeTime(internalMs),
         day_group: formatDayGroup(internalMs),
-        label_ids: labelSet.size ? Array.from(labelSet) : ['INBOX'],
+        label_ids: Array.from(labelSet),
       };
     })
   );
 
-  const threads = detailed.filter(Boolean);
-  threads.knownSenders = Array.from(threadKnownSenders);
+  return {
+    threads: detailed.filter(Boolean),
+    knownSenders: Array.from(threadKnownSenders),
+    nextPageToken: listData.nextPageToken || '',
+  };
+}
+
+/**
+ * Fetch recent Inbox Gmail threads and normalize them into Blood `GmailRawThread` objects.
+ * Also attaches `.knownSenders` and `.nextPageToken` on the returned array.
+ */
+export async function fetchRecentGmailThreads(accessToken, maxResults = 40) {
+  const res = await fetchGmailThreadsByQuery(accessToken, { query: 'in:inbox', maxResults });
+  const threads = res.threads;
+  threads.knownSenders = res.knownSenders;
+  threads.nextPageToken = res.nextPageToken;
   return threads;
+}
+
+/**
+ * Fetch archived Gmail threads (not in Inbox, Trash, Spam, or Drafts) — including
+ * emails archived outside of Sift — with pagination and optional search query.
+ */
+export async function fetchArchivedGmailThreads(
+  accessToken,
+  { maxResults = 40, pageToken = '', searchQuery = '' } = {}
+) {
+  const base = '-in:inbox -in:trash -in:spam -in:drafts';
+  const query = searchQuery && searchQuery.trim()
+    ? `${base} (${searchQuery.trim()})`
+    : base;
+  return fetchGmailThreadsByQuery(accessToken, { query, maxResults, pageToken });
 }
 
 function encodeBase64UrlUtf8(text) {

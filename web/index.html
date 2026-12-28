@@ -188,13 +188,24 @@
         <!-- Reading Pane -->
         <section class="reader-pane" id="reader-pane" aria-label="Conversation" hidden>
           <div class="reader-header">
-            <button type="button" class="icon-btn" id="btn-close-reader" aria-label="Back to list">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
-            </button>
+            <div class="reader-nav-group">
+              <button type="button" class="icon-btn" id="btn-close-reader" aria-label="Back to list">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+              </button>
+              <button type="button" class="icon-btn reader-nav-btn desktop-only" id="btn-reader-prev" aria-label="Previous email" title="Previous email (K)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <button type="button" class="icon-btn reader-nav-btn desktop-only" id="btn-reader-next" aria-label="Next email" title="Next email (J)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+            </div>
             <div class="reader-actions" id="reader-actions"></div>
           </div>
 
-          <div class="reader-body" id="reader-body"></div>
+          <div class="reader-body-stage" id="reader-body-stage">
+            <div class="reader-swipe-pill" id="reader-swipe-pill" aria-hidden="true"></div>
+            <div class="reader-body" id="reader-body"></div>
+          </div>
 
           <form class="quick-reply" id="quick-reply-form">
             <textarea id="quick-reply-input" rows="2" placeholder="Write a reply…" aria-label="Reply to conversation"></textarea>

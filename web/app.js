@@ -2,6 +2,7 @@ import { BloodEmailEngine } from './wasm-bridge.js';
 import { SqliteMailboxCache } from './sqlite-cache.js';
 import {
   authorizeGmail,
+  fetchArchivedGmailThreads,
   fetchRecentGmailThreads,
   fetchSentKnownSenders,
   getSavedClientId,
@@ -44,6 +45,9 @@ const ui = {
   pendingSend: null,
   pendingGoKey: false,
   goKeyTimer: null,
+  archivedNextPageToken: '',
+  archivedLoadedInSession: false,
+  archivedLoading: false,
 };
 
 // DOM References
@@ -64,6 +68,9 @@ const elStreamList = $('stream-list');
 const elReaderPane = $('reader-pane');
 const elReaderActions = $('reader-actions');
 const elReaderBody = $('reader-body');
+const elReaderSwipePill = $('reader-swipe-pill');
+const elBtnReaderPrev = $('btn-reader-prev');
+const elBtnReaderNext = $('btn-reader-next');
 const elQuickReplyForm = $('quick-reply-form');
 const elQuickReplyInput = $('quick-reply-input');
 const elQuickReplyTo = $('quick-reply-to');
@@ -756,6 +763,30 @@ function renderStream() {
     } else {
       html = `<div class="empty-state">Nothing in ${esc(sectionTitle(ui.section))}.</div>`;
     }
+
+    if (ui.section === 'done' && stateObj?.gmail_connected) {
+      if (ui.search.trim()) {
+        html += `
+          <div class="archive-footer">
+            <button type="button" class="btn-ghost" id="btn-search-gmail-archive" ${ui.archivedLoading ? 'disabled' : ''}>
+              ${ui.archivedLoading ? 'Searching Gmail archive…' : `Search all Gmail archive for “${esc(ui.search.trim())}”`}
+            </button>
+          </div>
+        `;
+      } else if (ui.archivedLoading) {
+        html += `<div class="archive-footer"><span class="archive-footer-note">Loading archived mail from Gmail…</span></div>`;
+      } else if (!ui.archivedLoadedInSession || ui.archivedNextPageToken) {
+        html += `
+          <div class="archive-footer">
+            <button type="button" class="btn-ghost" id="btn-load-more-archive">
+              ${ui.archivedLoadedInSession ? 'Load older archived mail' : 'Sync archived mail from Gmail'}
+            </button>
+          </div>
+        `;
+      } else {
+        html += `<div class="archive-footer"><span class="archive-footer-note">All archived mail loaded</span></div>`;
+      }
+    }
   }
 
   elStreamList.innerHTML = html;
@@ -765,6 +796,127 @@ function renderStream() {
     const firstEl = elStreamList.querySelector(`[data-row-key="${CSS.escape(ui.focusedKey)}"]`);
     if (firstEl) firstEl.classList.add('is-focused');
   }
+}
+
+const EMAIL_HTML_ELEMENTS = [
+  'a', 'abbr', 'address', 'article', 'aside', 'b', 'bdi', 'bdo', 'big',
+  'blockquote', 'br', 'caption', 'center', 'cite', 'code', 'col', 'colgroup',
+  'dd', 'del', 'details', 'dfn', 'div', 'dl', 'dt', 'em', 'figcaption',
+  'figure', 'font', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header',
+  'hr', 'i', 'img', 'ins', 'kbd', 'li', 'main', 'mark', 'nav', 'ol', 'p',
+  'picture', 'pre', 'q', 's', 'samp', 'section', 'small', 'span', 'strike',
+  'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th',
+  'thead', 'time', 'tr', 'tt', 'u', 'ul', 'var', 'wbr',
+];
+const EMAIL_HTML_ATTRS = [
+  'href', 'src', 'alt', 'title', 'colspan', 'rowspan', 'align', 'valign',
+  'dir', 'lang', 'width', 'height',
+];
+
+let domPurifyPromise = null;
+let readerRenderSeq = 0;
+
+function loadDOMPurify() {
+  domPurifyPromise ??= import('./vendor/purify.es.mjs').then((mod) => mod.default ?? mod);
+  return domPurifyPromise;
+}
+
+function looksLikeHtml(str) {
+  if (!str) return false;
+  const trimmed = str.trim();
+  if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<meta\b|<style\b)/i.test(trimmed)) return true;
+  return /<(?:p|div|table|tr|td|th|a|h[1-6]|ul|ol|li|blockquote|section|article|center|font|span|strong|em)\b[^>]*>[\s\S]*<\/(?:p|div|table|tr|td|th|a|h[1-6]|ul|ol|li|blockquote|section|article|center|font|span|strong|em)>/i.test(trimmed)
+    || /<br\s*\/?>/i.test(trimmed);
+}
+
+function postProcessEmailFragment(root) {
+  root.querySelectorAll('a').forEach((a) => {
+    const href = (a.getAttribute('href') || '').trim();
+    if (!/^(?:https?:|mailto:)/i.test(href)) {
+      a.removeAttribute('href');
+    } else {
+      a.setAttribute('target', '_blank');
+      a.setAttribute('rel', 'noopener noreferrer');
+    }
+  });
+  root.querySelectorAll('img').forEach((img) => {
+    const src = (img.getAttribute('src') || '').trim();
+    const w = parseInt(img.getAttribute('width') || '', 10);
+    const h = parseInt(img.getAttribute('height') || '', 10);
+    if (!/^(?:https?:|data:image\/)/i.test(src) || (w > 0 && w <= 2 && h > 0 && h <= 2)) {
+      img.remove();
+      return;
+    }
+    img.removeAttribute('width');
+    img.removeAttribute('height');
+    img.setAttribute('loading', 'lazy');
+    img.setAttribute('referrerpolicy', 'no-referrer');
+  });
+  root.querySelectorAll('table, td, th, div').forEach((el) => {
+    el.removeAttribute('width');
+    el.removeAttribute('height');
+  });
+}
+
+function renderPlainTextWithLinks(container, text) {
+  const frag = document.createDocumentFragment();
+  const urlRe = /https?:\/\/[^\s<>"')]+/g;
+  let lastIdx = 0;
+  let match;
+  while ((match = urlRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      frag.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    const url = match[0].replace(/[.,;:!?]+$/, '');
+    const trailing = match[0].slice(url.length);
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = url;
+    frag.appendChild(a);
+    if (trailing) frag.appendChild(document.createTextNode(trailing));
+    lastIdx = match.index + match[0].length;
+  }
+  if (lastIdx < text.length) {
+    frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+  container.replaceChildren(frag);
+}
+
+async function renderSanitizedEmailHtml(container, rawHtml, renderToken) {
+  const cleanedRaw = rawHtml
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+
+  let fragment = null;
+  if (typeof Document !== 'undefined' && 'parseHTML' in Document) {
+    const doc = Document.parseHTML(cleanedRaw, {
+      sanitizer: {
+        elements: ['html', 'body', ...EMAIL_HTML_ELEMENTS],
+        attributes: EMAIL_HTML_ATTRS,
+      },
+    });
+    if (doc?.body) {
+      fragment = document.createDocumentFragment();
+      fragment.append(...doc.body.childNodes);
+    }
+  } else {
+    const DOMPurify = await loadDOMPurify();
+    if (renderToken !== readerRenderSeq) return;
+    fragment = DOMPurify.sanitize(cleanedRaw, {
+      ALLOWED_TAGS: [...EMAIL_HTML_ELEMENTS, '#text'],
+      ALLOWED_ATTR: EMAIL_HTML_ATTRS,
+      ALLOW_ARIA_ATTR: false,
+      ALLOW_DATA_ATTR: false,
+      KEEP_CONTENT: false,
+      RETURN_DOM_FRAGMENT: true,
+    });
+  }
+  if (renderToken !== readerRenderSeq || !fragment) return;
+  postProcessEmailFragment(fragment);
+  container.replaceChildren(fragment);
 }
 
 function renderReader() {
@@ -777,6 +929,7 @@ function renderReader() {
 
   elReaderPane.hidden = false;
   elPanes.classList.add('has-reader');
+  const renderToken = ++readerRenderSeq;
 
   const isDone = thread.status === 'done';
   elReaderActions.innerHTML = `
@@ -803,26 +956,226 @@ function renderReader() {
       ? ' — in Waiting on stack'
       : '';
 
-  const msgsHtml = (thread.messages || []).map((m) => `
-    <article class="message-card">
-      <div class="message-meta">
-        <span class="avatar-circle ${m.is_me ? 'is-me' : ''}">${esc(initials(m.from_name))}</span>
-        <div class="message-sender-info">
-          <span class="message-sender-name">${esc(m.from_name)}</span>
-          <span class="message-sender-addr">${esc(m.from_email)}</span>
+  const messages = thread.messages || [];
+  const msgsHtml = messages.map((m, idx) => {
+    const isHtml = looksLikeHtml(m.body);
+    return `
+      <article class="message-card">
+        <div class="message-meta">
+          <span class="avatar-circle ${m.is_me ? 'is-me' : ''}">${esc(initials(m.from_name))}</span>
+          <div class="message-sender-info">
+            <span class="message-sender-name">${esc(m.from_name)}</span>
+            <span class="message-sender-addr">${esc(m.from_email)}</span>
+          </div>
+          <span class="message-time">${esc(m.time_label)}</span>
         </div>
-        <span class="message-time">${esc(m.time_label)}</span>
-      </div>
-      <div class="message-text">${esc(m.body)}</div>
-    </article>
-  `).join('');
+        <div class="${isHtml ? 'message-html' : 'message-text'}" data-msg-body-idx="${idx}"></div>
+      </article>
+    `;
+  }).join('');
 
   elReaderBody.innerHTML = `
     <h2 class="reader-subject">${esc(thread.subject)}</h2>
     <div class="reader-submeta">${esc(`${countText}, ${readText}${statusNote}`)}</div>
     ${msgsHtml}
   `;
+
+  messages.forEach((m, idx) => {
+    const bodyEl = elReaderBody.querySelector(`[data-msg-body-idx="${idx}"]`);
+    if (!bodyEl) return;
+    const rawBody = m.body || '';
+    if (looksLikeHtml(rawBody)) {
+      renderSanitizedEmailHtml(bodyEl, rawBody, renderToken).catch(() => {
+        if (renderToken === readerRenderSeq) {
+          renderPlainTextWithLinks(bodyEl, rawBody);
+        }
+      });
+    } else {
+      renderPlainTextWithLinks(bodyEl, rawBody);
+    }
+  });
+
   elQuickReplyTo.textContent = `Reply to ${thread.sender_name}`;
+
+  const prevTh = getAdjacentThread(-1);
+  const nextTh = getAdjacentThread(1);
+  if (elBtnReaderPrev) {
+    elBtnReaderPrev.disabled = !prevTh;
+    elBtnReaderPrev.title = prevTh ? `Previous: ${prevTh.sender_name} (K)` : 'First email';
+  }
+  if (elBtnReaderNext) {
+    elBtnReaderNext.disabled = !nextTh;
+    elBtnReaderNext.title = nextTh ? `Next: ${nextTh.sender_name} (J)` : 'Last email';
+  }
+}
+
+function getAdjacentThread(direction) {
+  if (!ui.openThreadId || !ui.visibleThreadIds.length) return null;
+  const idx = ui.visibleThreadIds.indexOf(ui.openThreadId);
+  if (idx === -1) return null;
+  const nextId = ui.visibleThreadIds[idx + direction];
+  return nextId ? findThread(nextId) : null;
+}
+
+function navigateOpenThread(direction) {
+  const neighbor = getAdjacentThread(direction);
+  if (!neighbor) return false;
+  openThread(neighbor.id);
+  elReaderBody.scrollTop = 0;
+  elReaderBody.classList.remove('is-entering-from-right', 'is-entering-from-left');
+  void elReaderBody.offsetWidth;
+  elReaderBody.classList.add(direction > 0 ? 'is-entering-from-right' : 'is-entering-from-left');
+  const statusEl = $('swipe-status');
+  if (statusEl) {
+    statusEl.textContent = `${direction > 0 ? 'Next' : 'Previous'} email: ${neighbor.subject}`;
+  }
+  return true;
+}
+
+function hasHorizontalScrollAncestor(target, dx) {
+  let node = target instanceof Element ? target : target?.parentElement;
+  while (node && node !== elReaderBody) {
+    if (node.scrollWidth > node.clientWidth + 4) {
+      const canScrollRight = dx < 0 && node.scrollLeft + node.clientWidth < node.scrollWidth - 2;
+      const canScrollLeft = dx > 0 && node.scrollLeft > 2;
+      if (canScrollRight || canScrollLeft) return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+function setupReaderSwipe() {
+  if (!elReaderBody) return;
+  const EDGE_GUARD_PX = 22;
+  const LOCK_PX = 14;
+  const COMMIT_PX = 68;
+  const FLICK_MIN_PX = 34;
+  const FLICK_VELOCITY = 0.42;
+
+  let active = false;
+  let locked = ''; // 'h' | 'v' | ''
+  let startX = 0;
+  let startY = 0;
+  let lastDx = 0;
+  let startTime = 0;
+  let startTarget = null;
+
+  const hidePill = () => {
+    if (!elReaderSwipePill) return;
+    elReaderSwipePill.classList.remove('is-visible', 'is-ready', 'is-prev', 'is-next');
+  };
+
+  const resetBodyTransform = (animate) => {
+    elReaderBody.style.transition = animate ? 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1)' : '';
+    elReaderBody.style.transform = '';
+    if (animate) {
+      window.setTimeout(() => {
+        elReaderBody.style.transition = '';
+      }, 190);
+    }
+  };
+
+  elReaderBody.addEventListener('touchstart', (e) => {
+    if (!ui.openThreadId || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (t.clientX < EDGE_GUARD_PX || t.clientX > window.innerWidth - EDGE_GUARD_PX) return;
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (window.getSelection?.()?.toString()) return;
+
+    active = true;
+    locked = '';
+    startX = t.clientX;
+    startY = t.clientY;
+    lastDx = 0;
+    startTime = Date.now();
+    startTarget = e.target;
+    elReaderBody.style.transition = '';
+  }, { passive: true });
+
+  elReaderBody.addEventListener('touchmove', (e) => {
+    if (!active || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - startX;
+    const dy = t.clientY - startY;
+
+    if (!locked) {
+      if (Math.abs(dy) > LOCK_PX && Math.abs(dy) >= Math.abs(dx)) {
+        locked = 'v';
+        active = false;
+        return;
+      }
+      if (Math.abs(dx) > LOCK_PX && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        if (hasHorizontalScrollAncestor(startTarget, dx)) {
+          locked = 'v';
+          active = false;
+          return;
+        }
+        locked = 'h';
+      } else {
+        return;
+      }
+    }
+
+    if (locked === 'h') {
+      e.preventDefault();
+      lastDx = dx;
+      const direction = dx < 0 ? 1 : -1; // swipe left = next, swipe right = previous
+      const neighbor = getAdjacentThread(direction);
+      const damped = neighbor
+        ? Math.max(-140, Math.min(140, dx * 0.72))
+        : Math.max(-44, Math.min(44, dx * 0.24));
+      elReaderBody.style.transform = `translateX(${damped}px)`;
+
+      if (elReaderSwipePill) {
+        const ready = Boolean(neighbor) && Math.abs(dx) >= COMMIT_PX;
+        elReaderSwipePill.textContent = neighbor
+          ? (direction > 0 ? `${neighbor.sender_name} →` : `← ${neighbor.sender_name}`)
+          : (direction > 0 ? 'Last email' : 'First email');
+        elReaderSwipePill.classList.toggle('is-next', direction > 0);
+        elReaderSwipePill.classList.toggle('is-prev', direction < 0);
+        elReaderSwipePill.classList.add('is-visible');
+        elReaderSwipePill.classList.toggle('is-ready', ready);
+      }
+    }
+  }, { passive: false });
+
+  const finishSwipe = () => {
+    if (!active) return;
+    const wasHorizontal = locked === 'h';
+    const dx = lastDx;
+    const dt = Math.max(1, Date.now() - startTime);
+    active = false;
+    locked = '';
+    lastDx = 0;
+    hidePill();
+
+    if (!wasHorizontal) return;
+
+    const direction = dx < 0 ? 1 : -1;
+    const neighbor = getAdjacentThread(direction);
+    const vx = Math.abs(dx) / dt;
+    const shouldCommit = Boolean(neighbor) && (
+      Math.abs(dx) >= COMMIT_PX || (Math.abs(dx) >= FLICK_MIN_PX && vx >= FLICK_VELOCITY)
+    );
+
+    if (shouldCommit) {
+      resetBodyTransform(false);
+      navigateOpenThread(direction);
+    } else {
+      resetBodyTransform(true);
+    }
+  };
+
+  elReaderBody.addEventListener('touchend', finishSwipe, { passive: true });
+  elReaderBody.addEventListener('touchcancel', () => {
+    active = false;
+    locked = '';
+    lastDx = 0;
+    hidePill();
+    resetBodyTransform(true);
+  }, { passive: true });
 }
 
 function ruleKindLabel(kind) {
@@ -927,6 +1280,13 @@ function setSection(section) {
     }
   }
   runQueryAndRender();
+
+  if (section === 'done' && stateObj?.gmail_connected && !ui.archivedLoadedInSession && !ui.archivedLoading) {
+    const sess = getSavedSession();
+    if (sess.accessToken && sess.email) {
+      loadMoreArchivedGmail({ interactive: false });
+    }
+  }
 }
 
 function openMobileSearch() {
@@ -1197,19 +1557,101 @@ function migrateLegacyStackRuleOrder(obj) {
 }
 
 async function syncLiveGmail(accessToken, email) {
-  const [rawThreads, sentKnown] = await Promise.all([
-    fetchRecentGmailThreads(accessToken, 35),
+  const [inboxThreads, archivedRes, sentKnown] = await Promise.all([
+    fetchRecentGmailThreads(accessToken, 40),
+    fetchArchivedGmailThreads(accessToken, { maxResults: 40 }).catch(() => ({
+      threads: [],
+      knownSenders: [],
+      nextPageToken: '',
+    })),
     fetchSentKnownSenders(accessToken, 60).catch(() => []),
   ]);
+
+  const seenIds = new Set(inboxThreads.map((t) => t.id));
+  const combined = [...inboxThreads];
+  for (const t of archivedRes.threads || []) {
+    if (!seenIds.has(t.id)) {
+      seenIds.add(t.id);
+      combined.push(t);
+    }
+  }
+
+  ui.archivedNextPageToken = archivedRes.nextPageToken || '';
+  ui.archivedLoadedInSession = true;
+
   const mergedKnown = Array.from(
-    new Set([...(sentKnown || []), ...(rawThreads.knownSenders || [])])
+    new Set([
+      ...(sentKnown || []),
+      ...(inboxThreads.knownSenders || []),
+      ...(archivedRes.knownSenders || []),
+    ])
   );
   dispatchAction({
     kind: 'import_gmail',
     account_email: email,
     known_senders: mergedKnown,
-    gmail_threads: rawThreads,
+    gmail_threads: combined,
   });
+}
+
+async function loadMoreArchivedGmail({ interactive = true, searchQuery = '' } = {}) {
+  if (ui.archivedLoading) return;
+  ui.archivedLoading = true;
+  renderStream();
+
+  try {
+    let sess = getSavedSession();
+    let accessToken = sess.accessToken;
+    let email = sess.email || stateObj?.account_email || '';
+
+    const fetchBatch = async (token) =>
+      fetchArchivedGmailThreads(token, {
+        maxResults: 40,
+        pageToken: searchQuery ? '' : ui.archivedNextPageToken,
+        searchQuery,
+      });
+
+    let res;
+    if (accessToken) {
+      try {
+        res = await fetchBatch(accessToken);
+      } catch {
+        accessToken = '';
+      }
+    }
+
+    if (!res) {
+      if (!interactive) return;
+      const clientId = getSavedClientId();
+      const auth = await authorizeGmail(clientId);
+      accessToken = auth.accessToken;
+      email = auth.email;
+      res = await fetchBatch(accessToken);
+    }
+
+    if (!searchQuery) {
+      ui.archivedNextPageToken = res.nextPageToken || '';
+      ui.archivedLoadedInSession = true;
+    }
+
+    if (res.threads.length > 0) {
+      dispatchAction({
+        kind: 'import_gmail',
+        account_email: email,
+        known_senders: res.knownSenders || [],
+        gmail_threads: res.threads,
+      });
+    } else if (interactive) {
+      showToast(searchQuery ? 'No matching archived emails in Gmail' : 'All archived mail is already loaded', false);
+    }
+  } catch (err) {
+    if (interactive) {
+      showToast(err?.message || 'Unable to load archived Gmail mail', false);
+    }
+  } finally {
+    ui.archivedLoading = false;
+    renderStream();
+  }
 }
 
 // ============================================================================
@@ -1417,6 +1859,8 @@ function wireEvents() {
   $('btn-shortcuts').addEventListener('click', () => dlgShortcuts.showModal());
   $('btn-gmail-connect').addEventListener('click', openGmailDialog);
   $('btn-close-reader').addEventListener('click', closeReader);
+  elBtnReaderPrev?.addEventListener('click', () => navigateOpenThread(-1));
+  elBtnReaderNext?.addEventListener('click', () => navigateOpenThread(1));
 
   if (elMobNavSearch) {
     elMobNavSearch.addEventListener('click', () => {
@@ -1456,6 +1900,11 @@ function wireEvents() {
   elStreamList.addEventListener('click', (e) => {
     if (e.target.closest('#btn-zen-reset')) { dispatchAction({ kind: 'reset_demo' }); return; }
     if (e.target.closest('#btn-zen-compose')) { openCompose(); return; }
+    if (e.target.closest('#btn-load-more-archive')) { loadMoreArchivedGmail({ interactive: true }); return; }
+    if (e.target.closest('#btn-search-gmail-archive')) {
+      loadMoreArchivedGmail({ interactive: true, searchQuery: ui.search.trim() });
+      return;
+    }
 
     const stackRow = e.target.closest('[data-stack-toggle]');
     if (stackRow) {
@@ -1720,10 +2169,18 @@ function wireEvents() {
 
     if (key === 'j' || e.key === 'ArrowDown') {
       e.preventDefault();
-      moveFocus(1);
+      if (ui.openThreadId) navigateOpenThread(1);
+      else moveFocus(1);
     } else if (key === 'k' || e.key === 'ArrowUp') {
       e.preventDefault();
-      moveFocus(-1);
+      if (ui.openThreadId) navigateOpenThread(-1);
+      else moveFocus(-1);
+    } else if (e.key === 'ArrowRight' && ui.openThreadId) {
+      e.preventDefault();
+      navigateOpenThread(1);
+    } else if (e.key === 'ArrowLeft' && ui.openThreadId) {
+      e.preventDefault();
+      navigateOpenThread(-1);
     } else if (e.key === 'Enter' || key === 'o') {
       if (ui.focusedKey.startsWith('thread:')) {
         e.preventDefault();
@@ -1939,6 +2396,7 @@ function setupSwipeEngine() {
 async function boot() {
   setupDialogFallbacks();
   setupSwipeEngine();
+  setupReaderSwipe();
   setupPwaInstall();
   wireEvents();
 

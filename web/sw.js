@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sift-pwa-v11';
+const CACHE_NAME = 'sift-pwa-v13';
 const ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,7 @@ const ASSETS = [
   './sift_engine.wasm',
   './vendor/sql-wasm.js',
   './vendor/sql-wasm.wasm',
+  './vendor/purify.es.mjs',
   './manifest.webmanifest',
   './icon.svg',
   './icon-192.png',
