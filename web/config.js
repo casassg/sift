@@ -7,10 +7,11 @@
  * To enable one-click "Continue with Google" for everyone on your GitHub Pages
  * deployment, paste your Google Cloud OAuth 2.0 Web Client ID below (safe to
  * commit — Web Client IDs are public identifiers gated by Authorized JavaScript
- * Origins such as https://casassg.github.io).
+ * Origins such as https://gerard.space).
  */
 export const SIFT_CONFIG = {
   DEFAULT_GMAIL_CLIENT_ID: '',
   REPO_URL: 'https://github.com/casassg/sift',
-  PAGES_ORIGIN: 'https://casassg.github.io',
+  PAGES_ORIGIN: 'https://gerard.space',
+  PAGES_URL: 'https://gerard.space/sift/',
 };

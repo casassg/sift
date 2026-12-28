@@ -36,10 +36,10 @@ Sift has no backend server: your browser talks directly to Google's Gmail REST A
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), enable the **Gmail API**.
 2. Open **Google Auth Platform → Clients → Create client → Web application**.
-3. Under **Authorized JavaScript origins**, add your deployment origin (e.g. `https://casassg.github.io`, and optionally `http://localhost:4173` for local dev).
+3. Under **Authorized JavaScript origins**, add `https://gerard.space` (and optionally `http://localhost:4173` for local dev).
 4. Copy your public Web Client ID and either:
    - Paste it into Sift's onboarding / **Settings & Gmail** dialog, or
-   - Set `DEFAULT_GMAIL_CLIENT_ID` in [`web/config.js`](web/config.js) so visitors get one-click **Continue with Google**.
+   - Set `DEFAULT_GMAIL_CLIENT_ID` in [`web/config.js`](web/config.js) so visitors at `https://gerard.space/sift/` get one-click **Continue with Google**.
 
 ## GitHub Pages Deployment
 
