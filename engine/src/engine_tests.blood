@@ -330,3 +330,66 @@ test "gmail import routes newsletters, bursts, and Sent contacts properly instea
     assert same_cnt == 2
     assert new_cnt == 1
 }
+
+test "one-time password stack groups 2FA and verification codes without false positives" {
+    let state = build_demo_state()
+    let imported = apply_action(move state, Action {
+        kind: "import_gmail"
+        account_email: "me@example.com"
+        known_senders: ["friend@example.com"]
+        gmail_threads: [
+            GmailRawThread {
+                id: "gm-otp-1"
+                subject: "Your Amazon one-time password"
+                from_name: "Amazon"
+                from_email: "account-update@amazon.com"
+                snippet: "Use 482910 to verify your sign-in."
+                body: "Your one-time password is 482910."
+                internal_date_ms: 1798430400000
+                time_label: "9:30 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            },
+            GmailRawThread {
+                id: "gm-otp-2"
+                subject: "GitHub verification code: 993104"
+                from_name: "GitHub"
+                from_email: "noreply@github.com"
+                snippet: "Enter this code to finish signing in."
+                body: "Verification code: 993104"
+                internal_date_ms: 1798430300000
+                time_label: "9:28 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            },
+            GmailRawThread {
+                id: "gm-laptop"
+                subject: "New laptop & Photoshop tips"
+                from_name: "Maya"
+                from_email: "friend@example.com"
+                snippet: "Setting up my laptop with Photoshop today."
+                body: "No code here, just laptop and photoshop notes."
+                internal_date_ms: 1798430200000
+                time_label: "9:20 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            }
+        ]
+    })
+
+    let snap = build_snapshot(imported.state, ViewQuery { section: "inbox" })
+    // Normal email with "laptop"/"photoshop" stays standalone in Today
+    assert snap.today_threads.len() == 1
+    assert snap.today_threads[0].id == "gm-laptop"
+
+    // Both OTP emails land in the One-time passwords stack (not New senders)
+    let otp_cnt: u64 = 0
+    let new_cnt: u64 = 0
+    for st in snap.stacks {
+        if st.kind == "otp" { otp_cnt = st.count }
+        if st.kind == "new_sender" { new_cnt = st.count }
+    }
+    assert otp_cnt == 2
+    assert new_cnt == 0
+}
+

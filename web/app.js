@@ -211,7 +211,7 @@ function toggleTheme() {
 }
 
 function getSavedFont() {
-  try { return localStorage.getItem(PREF_FONT_KEY) || 'editorial'; } catch { return 'editorial'; }
+  try { return localStorage.getItem(PREF_FONT_KEY) || 'sans'; } catch { return 'sans'; }
 }
 
 function getSavedAccent() {
@@ -223,9 +223,12 @@ function getSavedColorScheme() {
 }
 
 function persistPreferences() {
+  let fontExplicit = false;
+  try { fontExplicit = localStorage.getItem(PREF_FONT_KEY) !== null; } catch {}
   const prefs = {
     colorScheme: getSavedColorScheme(),
     font: getSavedFont(),
+    fontExplicit,
     accent: getSavedAccent(),
     autoAdvance: ui.autoAdvance,
     pinnedOnly: ui.pinnedOnly,
@@ -250,7 +253,10 @@ function hydratePreferences() {
         const meta = document.querySelector('meta[name="color-scheme"]');
         if (meta) meta.content = sqlPrefs.colorScheme;
       }
-      if (!localStorage.getItem(PREF_FONT_KEY) && sqlPrefs.font && sqlPrefs.font !== 'editorial') {
+      const shouldRestoreFont = sqlPrefs.font && sqlPrefs.font !== 'sans' && (
+        sqlPrefs.fontExplicit === true || sqlPrefs.font !== 'editorial'
+      );
+      if (!localStorage.getItem(PREF_FONT_KEY) && shouldRestoreFont) {
         applyFontPreference(sqlPrefs.font, { announce: false, persist: false });
       }
       if (!localStorage.getItem(PREF_ACCENT_KEY) && sqlPrefs.accent && sqlPrefs.accent !== 'pine') {
@@ -282,9 +288,9 @@ function hydratePreferences() {
 }
 
 function applyFontPreference(fontKey, { announce = false, persist = true } = {}) {
-  const valid = ['editorial', 'sans', 'literary', 'mono'];
-  const next = valid.includes(fontKey) ? fontKey : 'editorial';
-  if (next === 'editorial') {
+  const valid = ['sans', 'editorial', 'literary', 'mono'];
+  const next = valid.includes(fontKey) ? fontKey : 'sans';
+  if (next === 'sans') {
     delete document.documentElement.dataset.font;
     try { localStorage.removeItem(PREF_FONT_KEY); } catch {}
   } else {
@@ -294,7 +300,7 @@ function applyFontPreference(fontKey, { announce = false, persist = true } = {})
   syncSettingsPickers();
   if (persist) persistPreferences();
   if (announce) {
-    const names = { editorial: 'Editorial', sans: 'Crisp Sans', literary: 'Warm Serif', mono: 'Atelier Mono' };
+    const names = { sans: 'Crisp Sans', editorial: 'Editorial', literary: 'Warm Serif', mono: 'Atelier Mono' };
     showToast(`Font set to ${names[next]}`, false);
   }
 }
@@ -337,7 +343,7 @@ window.addEventListener('storage', (e) => {
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.content = e.newValue ?? 'light dark';
   } else if (e.key === PREF_FONT_KEY) {
-    applyFontPreference(e.newValue || 'editorial', { persist: false });
+    applyFontPreference(e.newValue || 'sans', { persist: false });
   } else if (e.key === PREF_ACCENT_KEY) {
     applyAccentPreference(e.newValue || 'pine', { persist: false });
   }
@@ -1180,6 +1186,7 @@ function setupReaderSwipe() {
 
 function ruleKindLabel(kind) {
   const map = {
+    otp: 'One-time password',
     same_sender: 'Same sender',
     new_sender: 'New sender',
     waiting_on: 'Waiting on',
@@ -1549,11 +1556,37 @@ function openGmailDialog() {
 }
 
 function migrateLegacyStackRuleOrder(obj) {
-  if (!obj || !Array.isArray(obj.stack_rules) || obj.stack_rules.length < 2) return false;
-  if (obj.stack_rules[0]?.id !== 'rule-new-sender') return false;
-  const [first, ...rest] = obj.stack_rules;
-  obj.stack_rules = [...rest, first];
-  return true;
+  if (!obj || !Array.isArray(obj.stack_rules)) return false;
+  let changed = false;
+
+  if (obj.stack_rules.length >= 2 && obj.stack_rules[0]?.id === 'rule-new-sender') {
+    const [first, ...rest] = obj.stack_rules;
+    obj.stack_rules = [...rest, first];
+    changed = true;
+  }
+
+  const hasOtp = obj.stack_rules.some((r) => r?.id === 'rule-otp' || r?.kind === 'otp');
+  if (!hasOtp && obj.stack_rules.length > 0) {
+    const otpRule = {
+      id: 'rule-otp',
+      kind: 'otp',
+      name: 'One-time passwords',
+      description: 'Group login codes, 2FA, and one-time verification passwords so they stay out of your way.',
+      enabled: true,
+      window_days: 0,
+      min_count: 1,
+      match_sender: '',
+      match_subject: '',
+      require_unsubscribe: false,
+      builtin: true,
+    };
+    const waitingIdx = obj.stack_rules.findIndex((r) => r?.id === 'rule-waiting-on');
+    const insertAt = waitingIdx >= 0 ? waitingIdx + 1 : 0;
+    obj.stack_rules.splice(insertAt, 0, otpRule);
+    changed = true;
+  }
+
+  return changed;
 }
 
 async function syncLiveGmail(accessToken, email) {

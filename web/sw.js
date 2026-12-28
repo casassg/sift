@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sift-pwa-v13';
+const CACHE_NAME = 'sift-pwa-v14';
 const ASSETS = [
   './',
   './index.html',

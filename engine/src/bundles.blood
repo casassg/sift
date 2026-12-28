@@ -31,9 +31,61 @@ pub fn detect_unsubscribe(explicit: bool, snippet: str, body: str, labels: [str]
     contains_ci(snippet, "unsubscribe") || contains_ci(body, "unsubscribe") || contains_ci(body, "manage preferences")
 }
 
-/// Default preconfigured Stack Rules: waiting_on, unsubscribe, same_sender, new_sender.
-/// Ordered so newsletters and repeated notifications fold into their proper stacks before
-/// genuine first-time individual senders are held in New senders.
+/// Detect whether a thread is a one-time password, 2FA, or verification code email.
+pub fn detect_otp(subject: str, snippet: str, body: str) -> bool {
+    let subj = to_ascii_lower(subject)
+    let snip = to_ascii_lower(snippet)
+    let lead = "$subj $snip"
+
+    if lead.contains("one-time password") || lead.contains("one time password") ||
+       lead.contains("one-time passcode") || lead.contains("one time passcode") ||
+       lead.contains("one-time code") || lead.contains("one time code") ||
+       lead.contains("verification code") || lead.contains("security code") ||
+       lead.contains("login code") || lead.contains("sign-in code") ||
+       lead.contains("sign in code") || lead.contains("signin code") ||
+       lead.contains("authentication code") || lead.contains("confirmation code") ||
+       lead.contains("access code") || lead.contains("passcode") ||
+       lead.contains("2fa") || lead.contains("two-factor") ||
+       lead.contains("your code is") || lead.contains("enter this code") ||
+       lead.contains("use this code") || lead.contains("temporary code") ||
+       lead.contains("verify your login") ||
+       lead.contains(" otp") || lead.contains("otp ") || lead.contains("otp:") ||
+       lead.contains("[otp]") || lead.contains("(otp)") || subj == "otp" {
+        return true
+    }
+
+    if !body.is_empty() {
+        let low_body = to_ascii_lower(body)
+        if low_body.contains("one-time password") || low_body.contains("one time password") ||
+           low_body.contains("one-time passcode") || low_body.contains("one-time code") ||
+           low_body.contains("verification code") || low_body.contains("security code") ||
+           low_body.contains("sign-in code") || low_body.contains("login code") ||
+           low_body.contains("authentication code") || low_body.contains("your code is") ||
+           low_body.contains("enter this code") || low_body.contains("use this code") {
+            return true
+        }
+    }
+
+    false
+}
+
+/// Built-in StackRule definition for one-time passwords and 2FA codes.
+pub fn default_otp_rule() -> StackRule {
+    StackRule {
+        id: "rule-otp"
+        kind: "otp"
+        name: "One-time passwords"
+        description: "Group login codes, 2FA, and one-time verification passwords so they stay out of your way."
+        enabled: true
+        window_days: 0
+        min_count: 1
+        builtin: true
+    }
+}
+
+/// Default preconfigured Stack Rules: waiting_on, otp, unsubscribe, same_sender, new_sender.
+/// Ordered so transient login codes, newsletters, and repeated notifications fold into their
+/// proper stacks before genuine first-time individual senders are held in New senders.
 pub fn default_stack_rules() -> Vec<StackRule> {
     [
         StackRule {
@@ -46,6 +98,7 @@ pub fn default_stack_rules() -> Vec<StackRule> {
             min_count: 1
             builtin: true
         },
+        default_otp_rule(),
         StackRule {
             id: "rule-unsubscribe"
             kind: "unsubscribe"

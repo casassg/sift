@@ -2,7 +2,7 @@
   "id": "./",
   "name": "Sift — Minimalist Inbox",
   "short_name": "Sift",
-  "description": "Minimalist Google Inbox × Superhuman email client powered by Blood WebAssembly.",
+  "description": "A quiet, fast minimalist email client powered by Blood WebAssembly.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

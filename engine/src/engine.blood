@@ -576,6 +576,25 @@ pub fn apply_action(move state: AppState, action: Action) -> DispatchResult {
                 s.stack_rules = move reordered
             }
         }
+        // Ensure built-in One-time passwords rule exists for upgraded mailboxes.
+        let has_otp_rule = false
+        for r in s.stack_rules {
+            if r.id == "rule-otp" || r.kind == "otp" { has_otp_rule = true }
+        }
+        if !has_otp_rule {
+            let with_otp: Vec<StackRule> = []
+            let inserted = false
+            for r in move s.stack_rules {
+                let is_waiting = r.id == "rule-waiting-on"
+                with_otp.push(move r)
+                if is_waiting && !inserted {
+                    with_otp.push(default_otp_rule())
+                    inserted = true
+                }
+            }
+            if !inserted { with_otp.push(default_otp_rule()) }
+            s.stack_rules = move with_otp
+        }
         for ks in action.known_senders {
             let clean = ks.trim()
             if !clean.is_empty() && !list_contains_ci(s.known_senders.view_of(), clean) {
@@ -635,6 +654,17 @@ priv fn custom_rule_matches(r: StackRule, t: Thread) -> bool {
         if !subj_hit { return false }
     }
     true
+}
+
+priv fn thread_is_otp(t: Thread) -> bool {
+    if t.sent_by_me { return false }
+    let body = ""
+    if !t.messages.is_empty() {
+        if t.messages.get_view(t.messages.len() - 1) is .Some(last_msg) {
+            body = last_msg.body.clone()
+        }
+    }
+    detect_otp(t.subject, t.snippet, body)
 }
 
 priv fn thread_is_waiting_on(t: Thread, window_days: u64, now_ms: i64) -> bool {
@@ -735,7 +765,9 @@ priv fn evaluate_stacks(
             for t in candidates {
                 if id_in_list(claimed.view_of(), t.id) { continue }
                 let hit = false
-                if rule.kind == "new_sender" {
+                if rule.kind == "otp" {
+                    hit = thread_is_otp(t)
+                } else if rule.kind == "new_sender" {
                     hit = !t.sent_by_me && !t.has_unsubscribe && !list_contains_ci(state.known_senders.view_of(), t.sender_email)
                 } else if rule.kind == "waiting_on" {
                     hit = thread_is_waiting_on(t, rule.window_days, now_ms)
