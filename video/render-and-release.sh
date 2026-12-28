@@ -6,14 +6,16 @@
 #   ./video/render-and-release.sh [--tag video-v1] [--repo casassg/sift] [--no-release]
 #
 # Environment overrides:
-#   BLOODSHOT_DIR   Path to an anomalyco/bloodshot checkout (default: "$HOME/bloodshot")
-#   RENDER_SCALE    Render pixel scale: 2 = 1920x1080 (default), 1 = 960x540 preview
+#   BLOODSHOT_DIR    Path to an anomalyco/bloodshot checkout (default: "$HOME/bloodshot")
+#   RENDER_SCALE     Render pixel scale: 2 = 1920x1080 (default), 1 = 960x540 preview
+#   SHUTTER_SAMPLES  Motion blur samples: auto (default) or 1..16
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BLOODSHOT_DIR="${BLOODSHOT_DIR:-$HOME/bloodshot}"
 RENDER_SCALE="${RENDER_SCALE:-2}"
+SHUTTER_SAMPLES="${SHUTTER_SAMPLES:-auto}"
 RELEASE_TAG="video-v1"
 RELEASE_TITLE="Sift Launch Video"
 GH_REPO="casassg/sift"
@@ -27,10 +29,11 @@ while [[ $# -gt 0 ]]; do
     --repo) GH_REPO="$2"; shift 2 ;;
     --bloodshot-dir) BLOODSHOT_DIR="$2"; shift 2 ;;
     --scale) RENDER_SCALE="$2"; shift 2 ;;
+    --shutter-samples) SHUTTER_SAMPLES="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --no-release) DO_RELEASE=0; shift ;;
     -h|--help)
-      sed -n '2,12p' "$0"
+      sed -n '2,13p' "$0"
       exit 0
       ;;
     *)
@@ -77,11 +80,11 @@ OUT_POSTER="$OUT_DIR/sift-promo-poster.png"
   echo "==> Rendering poster frame (f180)..."
   ./target/sift_promo --still "$OUT_POSTER" --at f180
 
-  echo "==> Rendering video to $OUT_MP4 (scale=${RENDER_SCALE}x)..."
+  echo "==> Rendering video to $OUT_MP4 (scale=${RENDER_SCALE}x, shutter=${SHUTTER_SAMPLES})..."
   if [[ "$RENDER_SCALE" == "1" ]]; then
-    ./scripts/bloodshot render sift_promo "$OUT_MP4" --size 960x540 --scale 1
+    ./scripts/bloodshot render sift_promo "$OUT_MP4" --size 960x540 --scale 1 --shutter-samples "$SHUTTER_SAMPLES"
   else
-    ./scripts/bloodshot render sift_promo "$OUT_MP4"
+    ./scripts/bloodshot render sift_promo "$OUT_MP4" --shutter-samples "$SHUTTER_SAMPLES"
   fi
 )
 

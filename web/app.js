@@ -1107,7 +1107,7 @@ function setupReaderSwipe() {
     const dy = t.clientY - startY;
 
     if (!locked) {
-      if (Math.abs(dy) > LOCK_PX && Math.abs(dy) >= Math.abs(dx)) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
         locked = 'v';
         active = false;
         return;
@@ -1125,6 +1125,13 @@ function setupReaderSwipe() {
     }
 
     if (locked === 'h') {
+      if (!e.cancelable) {
+        active = false;
+        locked = 'v';
+        hidePill();
+        resetBodyTransform(false);
+        return;
+      }
       e.preventDefault();
       lastDx = dx;
       const direction = dx < 0 ? 1 : -1; // swipe left = next, swipe right = previous
