@@ -44,6 +44,8 @@ jobs:
             libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             libpng-dev libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev \
             libmagickwand-6.q16-dev mesa-vulkan-drivers libvulkan1 \
+            libwayland-dev libxcb1-dev libxcb-randr0-dev libxcb-render0-dev \
+            libxcb-shm0-dev libx11-dev libxkbcommon-dev libdbus-1-dev xvfb \
             fonts-dejavu-core fonts-liberation fonts-noto-core
 
       - name: Install wgpu-native v29.0.1.1 and FFmpeg 8.1 shared
@@ -112,7 +114,7 @@ jobs:
           set -euo pipefail
           rm -rf "$BLOOD_CACHE_DIR"
           mkdir -m 700 "$BLOOD_CACHE_DIR"
-          ./video/render-and-release.sh --tag "$TAG" --scale "$SCALE"
+          xvfb-run -a -s "-screen 0 1920x1080x24" ./video/render-and-release.sh --tag "$TAG" --scale "$SCALE"
           "$HOME/.local/opt/ffmpeg-8/bin/ffprobe" -v error \
             -show_entries format=duration,size,bit_rate:stream=codec_name,width,height,r_frame_rate,sample_rate,channels \
             -of compact .build/video/sift-promo.mp4
