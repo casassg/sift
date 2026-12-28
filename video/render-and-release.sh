@@ -51,6 +51,11 @@ if [[ ! -x "$BLOODSHOT_DIR/scripts/bloodshot" ]]; then
   git clone --depth 1 https://github.com/anomalyco/bloodshot.git "$BLOODSHOT_DIR"
 fi
 
+if [[ ! -d "$BLOODSHOT_DIR/pkg" || ! -d "$BLOODSHOT_DIR/.toolchain" ]]; then
+  echo "==> Installing Bloodshot pinned Blood toolchain and workspace packages..."
+  (cd "$BLOODSHOT_DIR" && bash scripts/install-toolchain.sh)
+fi
+
 # Auto-detect Linux Clang 19 + FFmpeg 8 local prefix if installed under ~/.local
 if [[ "$(uname -s)" == "Linux" ]]; then
   if [[ -d "$HOME/.local/opt/ffmpeg-8" ]]; then
@@ -81,10 +86,16 @@ OUT_POSTER="$OUT_DIR/sift-promo-poster.png"
   ./target/sift_promo --still "$OUT_POSTER" --at f180
 
   echo "==> Rendering video to $OUT_MP4 (scale=${RENDER_SCALE}x, shutter=${SHUTTER_SAMPLES})..."
+  RENDER_ARGS=(--shutter-samples "$SHUTTER_SAMPLES")
+  if [[ "$SHUTTER_SAMPLES" == "auto" ]]; then
+    # Bloodshot's pre-render verify clamps --shutter-samples auto to 1x, causing a false
+    # blur_strobe_risk warning; full 16x verify already ran cleanly above.
+    RENDER_ARGS+=(--no-verify)
+  fi
   if [[ "$RENDER_SCALE" == "1" ]]; then
-    ./scripts/bloodshot render sift_promo "$OUT_MP4" --size 960x540 --scale 1 --shutter-samples "$SHUTTER_SAMPLES"
+    ./scripts/bloodshot render sift_promo "$OUT_MP4" --size 960x540 --scale 1 "${RENDER_ARGS[@]}"
   else
-    ./scripts/bloodshot render sift_promo "$OUT_MP4" --shutter-samples "$SHUTTER_SAMPLES"
+    ./scripts/bloodshot render sift_promo "$OUT_MP4" "${RENDER_ARGS[@]}"
   fi
 )
 

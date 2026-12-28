@@ -1,0 +1,118 @@
+name: Render and Release Launch Video (Bloodshot)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "video/**"
+      - ".github/workflows/release-video.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag"
+        type: string
+        default: "video-v1"
+      scale:
+        description: "Render scale (2 = 1920x1080, 1 = 960x540)"
+        type: choice
+        options:
+          - "2"
+          - "1"
+        default: "2"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "release-video"
+  cancel-in-progress: false
+
+jobs:
+  render-and-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux C, Vulkan, and font dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang-19 zlib1g-dev rsync unzip curl xz-utils pkg-config \
+            libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libpng-dev libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev \
+            libmagickwand-6.q16-dev mesa-vulkan-drivers libvulkan1 \
+            fonts-dejavu-core fonts-liberation fonts-noto-core
+
+      - name: Install wgpu-native v29.0.1.1 and FFmpeg 8.1 shared
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/opt/wgpu-29" "$HOME/.local/opt/ffmpeg-8"
+
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q "$RUNNER_TEMP/wgpu.zip" 'include/webgpu/*' 'lib/*' -d "$HOME/.local/opt/wgpu-29"
+          test -f "$HOME/.local/opt/wgpu-29/include/webgpu/webgpu.h"
+          test -f "$HOME/.local/opt/wgpu-29/include/webgpu/wgpu.h"
+
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" \
+            https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz
+          printf '%s  %s\n' e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222 "$RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$HOME/.local/opt/ffmpeg-8" --strip-components=1 \
+            --wildcards '*/include/*' '*/lib/*.so*' '*/bin/ffmpeg' '*/bin/ffprobe'
+          test -f "$HOME/.local/opt/ffmpeg-8/include/libavcodec/avcodec.h"
+          test -f "$HOME/.local/opt/ffmpeg-8/include/libavformat/avformat.h"
+
+      - name: Install clang-bloodshot wrapper
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          cat > "$HOME/.local/bin/clang-bloodshot" <<'EOF'
+          #!/bin/sh
+          ff_inc="$HOME/.local/opt/ffmpeg-8/include"
+          ff_lib="$HOME/.local/opt/ffmpeg-8/lib"
+          mode=link
+          is_ir=0
+          has_c=0
+          for a in "$@"; do
+            case "$a" in
+              --version|-dumpversion|-dumpmachine|-print-*|--help|-v) mode=probe ;;
+              -E|-c|-S|-fsyntax-only|-M|-MM) [ "$mode" = probe ] || mode=compile ;;
+              *.ll|*.bc|*.s) is_ir=1 ;;
+              *.c|*.C|*.h|*.m|-x) has_c=1 ;;
+            esac
+          done
+          case "$mode" in
+            probe) exec clang-19 "$@" ;;
+            compile)
+              if [ "$is_ir" = 0 ]; then
+                exec clang-19 -I"$ff_inc" "$@"
+              fi
+              exec clang-19 "$@"
+              ;;
+            link)
+              if [ "$has_c" = 1 ]; then
+                set -- -I"$ff_inc" "$@"
+              fi
+              exec clang-19 -L"$ff_lib" -Wl,-rpath,"$ff_lib" "$@"
+              ;;
+          esac
+          EOF
+          chmod +x "$HOME/.local/bin/clang-bloodshot"
+
+      - name: Render and publish Bloodshot launch video release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BLOOD_CACHE_DIR: ${{ runner.temp }}/blood-cache
+          TAG: ${{ inputs.tag || 'video-v1' }}
+          SCALE: ${{ inputs.scale || '2' }}
+        run: |
+          set -euo pipefail
+          rm -rf "$BLOOD_CACHE_DIR"
+          mkdir -m 700 "$BLOOD_CACHE_DIR"
+          ./video/render-and-release.sh --tag "$TAG" --scale "$SCALE"
+          "$HOME/.local/opt/ffmpeg-8/bin/ffprobe" -v error \
+            -show_entries format=duration,size,bit_rate:stream=codec_name,width,height,r_frame_rate,sample_rate,channels \
+            -of compact .build/video/sift-promo.mp4
