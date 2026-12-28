@@ -186,10 +186,12 @@ function toggleTheme() {
   if (target === systemScheme) {
     try { localStorage.removeItem('color-scheme'); } catch {}
     meta.content = 'light dark';
+    persistPreferences();
     showToast('Using system appearance', false);
   } else {
     try { localStorage.setItem('color-scheme', target); } catch {}
     meta.content = target;
+    persistPreferences();
     showToast(`Switched to ${target} appearance`, false);
   }
 }
@@ -202,7 +204,70 @@ function getSavedAccent() {
   try { return localStorage.getItem(PREF_ACCENT_KEY) || 'pine'; } catch { return 'pine'; }
 }
 
-function applyFontPreference(fontKey, { announce = false } = {}) {
+function getSavedColorScheme() {
+  try { return localStorage.getItem('color-scheme') || 'light dark'; } catch { return 'light dark'; }
+}
+
+function persistPreferences() {
+  const prefs = {
+    colorScheme: getSavedColorScheme(),
+    font: getSavedFont(),
+    accent: getSavedAccent(),
+    autoAdvance: ui.autoAdvance,
+    pinnedOnly: ui.pinnedOnly,
+    expandedStacks: Array.from(ui.expandedStacks),
+  };
+  try {
+    localStorage.setItem(PREF_AUTO_ADVANCE_KEY, ui.autoAdvance ? '1' : '0');
+    localStorage.setItem('sift_pinned_only', ui.pinnedOnly ? '1' : '0');
+    localStorage.setItem('sift_expanded_stacks', JSON.stringify(prefs.expandedStacks));
+  } catch {}
+  sqliteCache.savePrefs(prefs);
+}
+
+function hydratePreferences() {
+  const sqlPrefs = sqliteCache.loadPrefs();
+
+  // Restore color-scheme, font, and accent from SQLite if localStorage was cleared
+  if (sqlPrefs) {
+    try {
+      if (!localStorage.getItem('color-scheme') && sqlPrefs.colorScheme && sqlPrefs.colorScheme !== 'light dark') {
+        localStorage.setItem('color-scheme', sqlPrefs.colorScheme);
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.content = sqlPrefs.colorScheme;
+      }
+      if (!localStorage.getItem(PREF_FONT_KEY) && sqlPrefs.font && sqlPrefs.font !== 'editorial') {
+        applyFontPreference(sqlPrefs.font, { announce: false, persist: false });
+      }
+      if (!localStorage.getItem(PREF_ACCENT_KEY) && sqlPrefs.accent && sqlPrefs.accent !== 'pine') {
+        applyAccentPreference(sqlPrefs.accent, { announce: false, persist: false });
+      }
+    } catch {}
+  }
+
+  try {
+    const storedAdv = localStorage.getItem(PREF_AUTO_ADVANCE_KEY);
+    if (storedAdv === '0' || storedAdv === '1') {
+      ui.autoAdvance = storedAdv === '1';
+    } else if (typeof sqlPrefs?.autoAdvance === 'boolean') {
+      ui.autoAdvance = sqlPrefs.autoAdvance;
+    }
+
+    const storedPinned = localStorage.getItem('sift_pinned_only');
+    if (storedPinned === '1') ui.pinnedOnly = true;
+    else if (storedPinned === null && typeof sqlPrefs?.pinnedOnly === 'boolean') ui.pinnedOnly = sqlPrefs.pinnedOnly;
+
+    const storedExpanded = localStorage.getItem('sift_expanded_stacks');
+    const expandedList = storedExpanded ? JSON.parse(storedExpanded) : sqlPrefs?.expandedStacks;
+    if (Array.isArray(expandedList)) {
+      ui.expandedStacks = new Set(expandedList.filter((id) => typeof id === 'string'));
+    }
+  } catch {}
+
+  syncSettingsPickers();
+}
+
+function applyFontPreference(fontKey, { announce = false, persist = true } = {}) {
   const valid = ['editorial', 'sans', 'literary', 'mono'];
   const next = valid.includes(fontKey) ? fontKey : 'editorial';
   if (next === 'editorial') {
@@ -213,13 +278,14 @@ function applyFontPreference(fontKey, { announce = false } = {}) {
     try { localStorage.setItem(PREF_FONT_KEY, next); } catch {}
   }
   syncSettingsPickers();
+  if (persist) persistPreferences();
   if (announce) {
     const names = { editorial: 'Editorial', sans: 'Crisp Sans', literary: 'Warm Serif', mono: 'Atelier Mono' };
     showToast(`Font set to ${names[next]}`, false);
   }
 }
 
-function applyAccentPreference(accentKey, { announce = false } = {}) {
+function applyAccentPreference(accentKey, { announce = false, persist = true } = {}) {
   const valid = ['pine', 'cobalt', 'terracotta', 'plum', 'ochre', 'graphite'];
   const next = valid.includes(accentKey) ? accentKey : 'pine';
   if (next === 'pine') {
@@ -230,6 +296,7 @@ function applyAccentPreference(accentKey, { announce = false } = {}) {
     try { localStorage.setItem(PREF_ACCENT_KEY, next); } catch {}
   }
   syncSettingsPickers();
+  if (persist) persistPreferences();
   if (announce) {
     const names = { pine: 'Pine', cobalt: 'Cobalt', terracotta: 'Terracotta', plum: 'Plum', ochre: 'Ochre', graphite: 'Graphite' };
     showToast(`Accent color set to ${names[next]}`, false);
@@ -256,9 +323,9 @@ window.addEventListener('storage', (e) => {
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.content = e.newValue ?? 'light dark';
   } else if (e.key === PREF_FONT_KEY) {
-    applyFontPreference(e.newValue || 'editorial');
+    applyFontPreference(e.newValue || 'editorial', { persist: false });
   } else if (e.key === PREF_ACCENT_KEY) {
-    applyAccentPreference(e.newValue || 'pine');
+    applyAccentPreference(e.newValue || 'pine', { persist: false });
   }
 });
 
@@ -1204,6 +1271,7 @@ function wireEvents() {
 
   elPinFilterBtn.addEventListener('click', () => {
     ui.pinnedOnly = !ui.pinnedOnly;
+    persistPreferences();
     runQueryAndRender();
   });
 
@@ -1224,7 +1292,7 @@ function wireEvents() {
 
   elPrefAutoAdvance.addEventListener('change', () => {
     ui.autoAdvance = elPrefAutoAdvance.checked;
-    try { localStorage.setItem(PREF_AUTO_ADVANCE_KEY, ui.autoAdvance ? '1' : '0'); } catch {}
+    persistPreferences();
   });
 
   // Stream delegated clicks (Stacks are button-free; archive/snooze via swipe)
@@ -1238,6 +1306,7 @@ function wireEvents() {
       ui.focusedKey = `stack:${sid}`;
       if (ui.expandedStacks.has(sid)) ui.expandedStacks.delete(sid);
       else ui.expandedStacks.add(sid);
+      persistPreferences();
       runQueryAndRender();
       return;
     }
@@ -1707,16 +1776,12 @@ async function boot() {
   wireEvents();
 
   try {
-    const storedAdv = localStorage.getItem(PREF_AUTO_ADVANCE_KEY);
-    if (storedAdv === '0') ui.autoAdvance = false;
-  } catch {}
-
-  try {
     const [loadedEngine] = await Promise.all([
       BloodEmailEngine.load('./sift_engine.wasm'),
       sqliteCache.init(),
     ]);
     engine = loadedEngine;
+    hydratePreferences();
 
     let saved = sqliteCache.loadStateJson();
     if (saved) {

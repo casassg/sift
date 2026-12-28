@@ -254,6 +254,35 @@ export class SqliteMailboxCache {
     }
   }
 
+  loadPrefs() {
+    if (!this.db) return null;
+    try {
+      const res = this.db.exec("SELECT value FROM app_meta WHERE key = 'user_prefs' LIMIT 1");
+      if (res.length > 0 && res[0].values.length > 0 && res[0].values[0][0]) {
+        return JSON.parse(String(res[0].values[0][0]));
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  savePrefs(prefs) {
+    if (!this.db) return;
+    try {
+      const stmt = this.db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)');
+      stmt.run(['user_prefs', JSON.stringify(prefs)]);
+      stmt.free();
+      const bytes = this.db.export();
+      this.lastByteSize = bytes.byteLength;
+      this._persistChain = this._persistChain
+        .then(() => writeIdbBytes(bytes))
+        .catch(() => {});
+    } catch (err) {
+      console.warn('SQLite prefs save skipped:', err);
+    }
+  }
+
   getStats() {
     if (!this.db) {
       return {
