@@ -207,6 +207,10 @@ html, body {
   text-rendering: optimizeLegibility;
 }
 
+#sift-app {
+  height: 100%;
+}
+
 button, input, textarea, select {
   font: inherit;
   color: inherit;
@@ -658,6 +662,7 @@ kbd {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  contain: layout style;
   border-right: 1px solid transparent;
 }
 
@@ -668,6 +673,7 @@ kbd {
 .stream-inner {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   padding: 10px 24px 48px;
   scrollbar-width: thin;
 }
@@ -912,6 +918,7 @@ kbd {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  contain: layout style;
   background: var(--surface);
   overflow: hidden;
 }
@@ -1318,6 +1325,11 @@ kbd {
 .toast-action-btn.is-accent { color: var(--pine-dark); opacity: 1; }
 .toast-action-btn[hidden] { display: none; }
 
+@keyframes toast-countdown {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
 .toast-progress {
   position: absolute;
   left: 0;
@@ -1326,6 +1338,9 @@ kbd {
   width: 100%;
   background: var(--pine-dark);
   transform-origin: left center;
+}
+.toast-progress.is-running {
+  animation: toast-countdown 5s linear forwards;
 }
 .toast-progress[hidden] { display: none; }
 
@@ -2866,6 +2881,62 @@ dialog.modal.compose-zen::backdrop {
   }
 }
 
+/* Quiet Gmail sync / reconnect pill */
+.account-dot.is-stale {
+  background: var(--snooze);
+}
+
+.sync-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--snooze) 38%, var(--hairline));
+  background: color-mix(in srgb, var(--snooze) 10%, transparent);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--snooze);
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.sync-pill-btn:hover {
+  background: color-mix(in srgb, var(--snooze) 16%, transparent);
+  border-color: color-mix(in srgb, var(--snooze) 52%, var(--hairline));
+}
+
+.sync-pill-btn:active {
+  transform: scale(0.98);
+}
+
+.sync-pill-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.sync-pill-btn[hidden] {
+  display: none;
+}
+
+.sync-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--snooze);
+  flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  .sync-pill-btn {
+    height: 32px;
+    padding: 0 9px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+}
+
 .archive-footer {
   display: flex;
   align-items: center;
@@ -2973,5 +3044,34 @@ dialog.modal.compose-zen::backdrop {
     animation: none;
   }
 }
+
+/* ==========================================================================
+   Off-screen Scroll Virtualization (below-the-fold rows & message cards only)
+   ========================================================================== */
+@supports (content-visibility: auto) {
+  .SwipeableList-item.is-below-fold {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 54px;
+  }
+
+  .message-card.is-below-fold {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 260px;
+  }
+
+  @media (max-width: 900px) {
+    .SwipeableList-item.is-below-fold {
+      contain-intrinsic-block-size: auto 78px;
+    }
+  }
+}
+
+@supports not (content-visibility: auto) {
+  .SwipeableList-item.is-below-fold,
+  .message-card.is-below-fold {
+    contain: layout style paint;
+  }
+}
+
 
 

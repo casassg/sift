@@ -1,0 +1,591 @@
+namespace sift
+
+// ============================================================================
+// Concrete `pkg/verify` conformance over production reconciler functions
+// (`reconcile_bootstrap_baselines`, `reconcile_plan_push`, `reconcile_plan_pull`,
+// `reconcile_apply_pull`) + token auto-renewal state machine + unit tests.
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct ConcreteReconcileModel {}
+
+impl verify.Model<ReconcileState, ReconcileEvent> for ConcreteReconcileModel {
+    fn init(_m: Self, mut out: Vec<ReconcileState>) {
+        out.push(ReconcileState {})
+    }
+
+    fn actions(_m: Self, s: ReconcileState, mut out: Vec<ReconcileEvent>) {
+        match s.local_status {
+            .Inbox => {
+                out.push(.LocalArchive)
+                out.push(.LocalSnooze)
+            },
+            .Done => out.push(.LocalMoveToInbox),
+            .Snoozed => out.push(.LocalWakeSnooze),
+        }
+        if s.local_unread { out.push(.LocalMarkRead) } else { out.push(.LocalMarkUnread) }
+        out.push(.LocalTogglePin)
+        if s.remote.in_inbox { out.push(.RemoteArchive) } else { out.push(.RemoteMoveToInbox) }
+        if s.remote.unread { out.push(.RemoteMarkRead) } else { out.push(.RemoteMarkUnread) }
+        out.push(.RemoteToggleStar)
+        out.push(.RemoteNewReply)
+        if reconcile_has_local_drift(s) {
+            out.push(.ReconcilePush)
+        } else {
+            out.push(.ReconcilePull)
+        }
+    }
+
+    fn step(_m: Self, s: ReconcileState, a: ReconcileEvent) -> Option<ReconcileState> {
+        reconcile_step(s, a)
+    }
+
+    fn check(_m: Self, s: ReconcileState, mut broken: Vec<verify.FailureId>) {
+        if !reconcile_invariants_ok(s) {
+            broken.push(verify.FailureId.invariant("concrete-reconcile", verify.FailureKind.Custom("invariant")))
+        }
+    }
+}
+
+impl verify.Named<ReconcileEvent> for ConcreteReconcileModel {
+    fn action_name(_m: Self, a: ReconcileEvent) -> str {
+        match a {
+            .LocalArchive => "local_archive",
+            .LocalMoveToInbox => "local_move_to_inbox",
+            .LocalMarkRead => "local_mark_read",
+            .LocalMarkUnread => "local_mark_unread",
+            .LocalTogglePin => "local_toggle_pin",
+            .LocalSnooze => "local_snooze",
+            .LocalWakeSnooze => "local_wake_snooze",
+            .RemoteArchive => "remote_archive",
+            .RemoteMoveToInbox => "remote_move_to_inbox",
+            .RemoteMarkRead => "remote_mark_read",
+            .RemoteMarkUnread => "remote_mark_unread",
+            .RemoteToggleStar => "remote_toggle_star",
+            .RemoteNewReply => "remote_new_reply",
+            .TokenExpire => "token_expire",
+            .TokenRefresh => "token_refresh",
+            .BootstrapBaseline => "bootstrap_baseline",
+            .ReconcilePush => "reconcile_push",
+            .ReconcilePull => "reconcile_pull",
+        }
+    }
+}
+
+priv fn make_raw_thread(id: str, history_id: str, ms: i64, labels: Vec<str>) -> GmailRawThread {
+    GmailRawThread {
+        id: id.clone()
+        history_id: history_id.clone()
+        subject: "Concrete check"
+        from_name: "Clara Novak"
+        from_email: "clara@foundry.press"
+        to_email: "alex@sift.mail"
+        snippet: "Checking concrete reconciler."
+        body: "Hello from Gmail."
+        has_unsubscribe: false
+        internal_date_ms: ms
+        time_label: "Today"
+        day_group: "Today"
+        label_ids: labels.clone()
+    }
+}
+
+priv fn sync_labels_vec(l: SyncLabels) -> Vec<str> {
+    let out: Vec<str> = []
+    if l.in_inbox { out.push("INBOX") }
+    if l.unread { out.push("UNREAD") }
+    if l.starred { out.push("STARRED") }
+    out
+}
+
+priv fn base_to_labels(b: SyncBaseline) -> SyncLabels {
+    SyncLabels {
+        in_inbox: b.remote_in_inbox
+        unread: b.remote_unread
+        starred: b.remote_starred
+    }
+}
+
+priv fn make_concrete_app() -> AppState {
+    let init_state = AppState {
+        known_senders: []
+        muted_senders: []
+        stack_rules: default_stack_rules()
+        threads: []
+        undo_stack: []
+    }
+    let res = apply_action(move init_state, Action {
+        kind: "import_gmail"
+        account_email: "alex@sift.mail"
+        gmail_threads: [make_raw_thread("gm-c1", "10", 1798360000000, ["INBOX", "UNREAD"])]
+    })
+    res.state
+}
+
+priv struct ReconcilerConcreteSut {
+    state: AppState
+    baselines: Vec<SyncBaseline>
+    remote: SyncLabels = SyncLabels {}
+    remote_newer_msg: bool = false
+    remote_seq: i64 = 1798360000000
+    hist_seq: u64 = 10
+}
+
+impl verify.Sut<ReconcileState, ReconcileEvent> for ReconcilerConcreteSut {
+    fn reset(mut sut: Self) {
+        sut.state = make_concrete_app()
+        sut.baselines = [SyncBaseline {
+            thread_id: "gm-c1"
+            remote_in_inbox: true
+            remote_unread: true
+            remote_starred: false
+            remote_history_id: "10"
+            last_reconciled_ms: 1798360000000
+        }]
+        sut.remote = SyncLabels {}
+        sut.remote_newer_msg = false
+        sut.remote_seq = 1798360000000
+        sut.hist_seq = 10
+    }
+
+    fn apply(mut sut: Self, a: ReconcileEvent) fails { verify.Refused } {
+        match a {
+            .LocalArchive => {
+                let res = apply_action(sut.state.clone(), Action { kind: "mark_done", thread_id: "gm-c1" })
+                sut.state = move res.state
+            },
+            .LocalMoveToInbox => {
+                let res = apply_action(sut.state.clone(), Action { kind: "mark_inbox", thread_id: "gm-c1" })
+                sut.state = move res.state
+            },
+            .LocalMarkRead => {
+                let res = apply_action(sut.state.clone(), Action { kind: "mark_read", thread_id: "gm-c1" })
+                sut.state = move res.state
+            },
+            .LocalMarkUnread => {
+                let res = apply_action(sut.state.clone(), Action { kind: "mark_unread", thread_id: "gm-c1" })
+                sut.state = move res.state
+            },
+            .LocalTogglePin => {
+                let res = apply_action(sut.state.clone(), Action { kind: "toggle_pin", thread_id: "gm-c1" })
+                sut.state = move res.state
+                if sut.state.threads.get_view(0) is .Some(t) && t.pinned {
+                    sut.remote_newer_msg = false
+                }
+            },
+            .LocalSnooze => {
+                let res = apply_action(sut.state.clone(), Action {
+                    kind: "snooze_thread"
+                    thread_id: "gm-c1"
+                    snooze_label: "Tomorrow, 8:00 AM"
+                    snooze_until_ms: 1798500000000
+                })
+                sut.state = move res.state
+            },
+            .LocalWakeSnooze => {
+                let res = apply_action(sut.state.clone(), Action {
+                    kind: "wake_snoozed"
+                    now_ms: 1798600000000
+                })
+                sut.state = move res.state
+                sut.remote_newer_msg = false
+            },
+            .RemoteArchive => {
+                sut.remote = SyncLabels { in_inbox: false, ..sut.remote }
+                sut.remote_newer_msg = false
+                sut.hist_seq += 1
+            },
+            .RemoteMoveToInbox => {
+                sut.remote = SyncLabels { in_inbox: true, ..sut.remote }
+                sut.hist_seq += 1
+            },
+            .RemoteMarkRead => {
+                sut.remote = SyncLabels { unread: false, ..sut.remote }
+                sut.hist_seq += 1
+            },
+            .RemoteMarkUnread => {
+                sut.remote = SyncLabels { unread: true, ..sut.remote }
+                sut.hist_seq += 1
+            },
+            .RemoteToggleStar => {
+                sut.remote = SyncLabels { starred: !sut.remote.starred, ..sut.remote }
+                sut.hist_seq += 1
+            },
+            .RemoteNewReply => {
+                let local_snoozed = match sut.state.threads.get_view(0) {
+                    .Some(t) => t.status == "snoozed",
+                    .None => false,
+                }
+                sut.remote = SyncLabels { in_inbox: true, unread: true, ..sut.remote }
+                sut.remote_newer_msg = local_snoozed
+                sut.remote_seq += 1000
+                sut.hist_seq += 1
+            },
+            .ReconcilePush => {
+                let plan = reconcile_plan_push(sut.state, ReconcilePushPlanRequest {
+                    baselines: sut.baselines.clone()
+                    pending_send_count: 0
+                })
+                for op in plan.ops {
+                    let next_in = sut.remote.in_inbox
+                    let next_un = sut.remote.unread
+                    let next_st = sut.remote.starred
+                    for lbl in op.add_label_ids {
+                        if lbl == "INBOX" { next_in = true }
+                        if lbl == "UNREAD" { next_un = true }
+                        if lbl == "STARRED" { next_st = true }
+                    }
+                    for lbl in op.remove_label_ids {
+                        if lbl == "INBOX" { next_in = false }
+                        if lbl == "UNREAD" { next_un = false }
+                        if lbl == "STARRED" { next_st = false }
+                    }
+                    sut.remote = SyncLabels { in_inbox: next_in, unread: next_un, starred: next_st }
+                    sut.baselines = [op.desired.clone()]
+                    sut.hist_seq += 1
+                }
+            },
+            .ReconcilePull => {
+                let refs: Vec<InboxThreadRef> = []
+                if sut.remote.in_inbox {
+                    refs.push(InboxThreadRef { thread_id: "gm-c1", history_id: "${sut.hist_seq}" })
+                }
+                let plan = reconcile_plan_pull(sut.state, ReconcilePullPlanRequest {
+                    inbox_refs: move refs
+                    baselines: sut.baselines.clone()
+                    inbox_truncated: false
+                })
+                if plan.blocked_by_local_drift { fail verify.Refused {} }
+                let fetched: Vec<GmailRawThread> = []
+                let need_fetch = !plan.to_fetch_ids.is_empty() || !plan.external_missing_ids.is_empty()
+                if need_fetch {
+                    fetched.push(make_raw_thread("gm-c1", "${sut.hist_seq}", sut.remote_seq, sync_labels_vec(sut.remote)))
+                } else {
+                    // Always pass latest state in single-thread model when remote changed without history bump
+                    fetched.push(make_raw_thread("gm-c1", "${sut.hist_seq}", sut.remote_seq, sync_labels_vec(sut.remote)))
+                }
+                let res = reconcile_apply_pull(sut.state.clone(), ReconcilePullApplyRequest {
+                    account_email: "alex@sift.mail"
+                    fetched_threads: move fetched
+                    baselines: sut.baselines.clone()
+                    now_ms: sut.remote_seq
+                    is_initial_chunk: false
+                    silent: true
+                })
+                sut.state = move res.state
+                if !res.baseline_updates.is_empty() {
+                    sut.baselines = move res.baseline_updates
+                }
+                sut.remote_newer_msg = false
+            },
+            _ => fail verify.Refused {},
+        }
+    }
+
+    fn observe(sut: Self) -> ReconcileState {
+        let th = match sut.state.threads.get_view(0) {
+            .Some(t) => t,
+            .None => return ReconcileState {},
+        }
+        let base = match sut.baselines.get_view(0) {
+            .Some(b) => base_to_labels(b),
+            .None => SyncLabels {},
+        }
+        ReconcileState {
+            local_status: ThreadStatus.from_str(th.status)
+            local_unread: th.unread
+            local_pinned: th.pinned
+            has_baseline: !sut.baselines.is_empty()
+            baseline: base
+            remote: sut.remote
+            remote_newer_msg: sut.remote_newer_msg
+            auth: AuthSession.Live
+        }
+    }
+}
+
+test "formal verification: concrete Blood reconciler conforms 1-to-1 to ReconcileState" {
+    let sp = verify.spec<ConcreteReconcileModel, ReconcileState, ReconcileEvent>(ConcreteReconcileModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "concrete-reconcile-explore", max_states: .Some(12000) })
+    assert g.is_exhausted()
+    let sut = ReconcilerConcreteSut {
+        state: make_concrete_app()
+        baselines: [SyncBaseline {
+            thread_id: "gm-c1"
+            remote_in_inbox: true
+            remote_unread: true
+            remote_starred: false
+            remote_history_id: "10"
+            last_reconciled_ms: 1798360000000
+        }]
+    }
+    sp.conform(g, mut sut, verify.ConformOptions { name: "concrete-reconcile-conform" })
+}
+
+// ============================================================================
+// Token auto-renewal state machine (proactive + reactive + cooldown)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TokenPhase {
+    Live,
+    ExpiringSoon,
+    Expired,
+    CooldownBlocked,
+    NeedsAuth,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TokenState {
+    phase: TokenPhase = TokenPhase.Live
+    has_queued_drift: bool = false
+    silent_attempts: u8 = 0u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TokenEvent {
+    QueueLocalDrift,
+    ApproachingExpiry,
+    TokenExpired,
+    SilentRenewOk,
+    SilentRenewBlocked,
+    CooldownElapsed,
+    ManualReconnect,
+    DrainDrift,
+}
+
+@derive(Copy, Eq)
+priv struct TokenModel {}
+
+impl verify.Model<TokenState, TokenEvent> for TokenModel {
+    fn init(_m: Self, mut out: Vec<TokenState>) {
+        out.push(TokenState {})
+    }
+
+    fn actions(_m: Self, s: TokenState, mut out: Vec<TokenEvent>) {
+        if !s.has_queued_drift { out.push(.QueueLocalDrift) }
+        match s.phase {
+            .Live => {
+                out.push(.ApproachingExpiry)
+                out.push(.TokenExpired)
+                if s.has_queued_drift { out.push(.DrainDrift) }
+            },
+            .ExpiringSoon => {
+                out.push(.SilentRenewOk)
+                out.push(.SilentRenewBlocked)
+                out.push(.TokenExpired)
+            },
+            .Expired => {
+                out.push(.SilentRenewOk)
+                out.push(.SilentRenewBlocked)
+            },
+            .CooldownBlocked => {
+                out.push(.ManualReconnect)
+                out.push(.CooldownElapsed)
+            },
+            .NeedsAuth => {
+                out.push(.ManualReconnect)
+            },
+        }
+    }
+
+    fn step(_m: Self, s: TokenState, a: TokenEvent) -> Option<TokenState> {
+        match a {
+            .QueueLocalDrift => .Some(TokenState { has_queued_drift: true, ..s }),
+            .ApproachingExpiry => if s.phase == .Live { .Some(TokenState { phase: .ExpiringSoon, ..s }) } else { .None },
+            .TokenExpired => if s.phase == .Live || s.phase == .ExpiringSoon { .Some(TokenState { phase: .Expired, ..s }) } else { .None },
+            .SilentRenewOk => if s.phase == .ExpiringSoon || s.phase == .Expired {
+                .Some(TokenState { phase: .Live, silent_attempts: 0u8, ..s })
+            } else { .None },
+            .SilentRenewBlocked => if s.phase == .ExpiringSoon || s.phase == .Expired {
+                .Some(TokenState { phase: .CooldownBlocked, silent_attempts: s.silent_attempts + 1u8, ..s })
+            } else { .None },
+            .CooldownElapsed => if s.phase == .CooldownBlocked {
+                .Some(TokenState { phase: .NeedsAuth, ..s })
+            } else { .None },
+            .ManualReconnect => if s.phase == .CooldownBlocked || s.phase == .NeedsAuth {
+                .Some(TokenState { phase: .Live, silent_attempts: 0u8, ..s })
+            } else { .None },
+            .DrainDrift => if s.phase == .Live && s.has_queued_drift {
+                .Some(TokenState { has_queued_drift: false, ..s })
+            } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: TokenState, mut broken: Vec<verify.FailureId>) {
+        // Blocked silent renew must never spin beyond 1 attempt without cooldown/manual reconnect.
+        if s.silent_attempts > 1u8 {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("silent-renew-spin")))
+        }
+    }
+}
+
+test "formal verification: token auto-renewal enforces single-attempt cooldown and preserves queued drift" {
+    let sp = verify.spec<TokenModel, TokenState, TokenEvent>(TokenModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "token-renewal-safety" })
+    assert g.is_exhausted()
+    assert g.states_len() >= 10
+}
+
+// ============================================================================
+// Unit tests: upgrade bootstrap, 550-email delta historyId, snooze, HTML/stats
+// ============================================================================
+
+test "upgrade bootstrap archives threads already marked Done locally" {
+    let th = gmail_to_thread(make_raw_thread("gm-up", "5", 1000, ["INBOX"]))
+    th.status = "done"
+    th.pinned = false
+    let state = AppState {
+        gmail_connected: true
+        account_email: "alex@sift.mail"
+        stack_rules: default_stack_rules()
+        threads: [move th]
+    }
+    let seeded = reconcile_bootstrap_baselines(state, ReconcileBootstrapRequest {
+        inbox_refs: [InboxThreadRef { thread_id: "gm-up", history_id: "5" }]
+        baselines: []
+        now_ms: 2000
+    })
+    assert seeded.len() == 1
+    assert seeded[0].remote_in_inbox
+
+    let plan = reconcile_plan_push(state, ReconcilePushPlanRequest {
+        baselines: move seeded
+        pending_send_count: 0
+    })
+    assert plan.ops.len() == 1
+    assert plan.pending_count == 1
+    assert plan.ops[0].remove_label_ids.len() == 1
+    assert plan.ops[0].remove_label_ids[0] == "INBOX"
+}
+
+test "550-email paginated inbox uses historyId delta to fetch only changed and new threads" {
+    let fetched: Vec<GmailRawThread> = []
+    let refs1: Vec<InboxThreadRef> = []
+    for i in 0..550 {
+        let tid = "gm-m-$i"
+        let hid = "h-$i-1"
+        refs1.push(InboxThreadRef { thread_id: tid.clone(), history_id: hid.clone() })
+        fetched.push(make_raw_thread(tid, hid, 1798300000000 + i.to_i64(), ["INBOX", "UNREAD"]))
+    }
+    let empty_app = AppState {
+        stack_rules: default_stack_rules()
+        threads: []
+    }
+    let p1 = reconcile_plan_pull(empty_app, ReconcilePullPlanRequest {
+        inbox_refs: refs1.clone()
+        baselines: []
+        inbox_truncated: false
+    })
+    assert !p1.blocked_by_local_drift
+    assert p1.to_fetch_ids.len() == 550
+    assert p1.unchanged_count == 0
+
+    let applied1 = reconcile_apply_pull(move empty_app, ReconcilePullApplyRequest {
+        account_email: "alex@sift.mail"
+        fetched_threads: move fetched
+        baselines: []
+        now_ms: 1798360000000
+        is_initial_chunk: true
+        silent: false
+    })
+    assert applied1.state.threads.len() == 550
+    assert applied1.baseline_updates.len() == 550
+
+    // Poll #2: 548 unchanged, 2 bumped historyId, 1 brand-new email.
+    let refs2: Vec<InboxThreadRef> = []
+    for i in 0..550 {
+        let hid = if i == 10 || i == 520 { "h-$i-2" } else { "h-$i-1" }
+        refs2.push(InboxThreadRef { thread_id: "gm-m-$i", history_id: hid })
+    }
+    refs2.push(InboxThreadRef { thread_id: "gm-brand-new", history_id: "h-new-1" })
+
+    let p2 = reconcile_plan_pull(applied1.state, ReconcilePullPlanRequest {
+        inbox_refs: move refs2
+        baselines: applied1.baseline_updates.clone()
+        inbox_truncated: false
+    })
+    assert !p2.blocked_by_local_drift
+    assert p2.unchanged_count == 548
+    assert p2.to_fetch_ids.len() == 3
+    assert p2.external_missing_ids.is_empty()
+
+    let applied2 = reconcile_apply_pull(applied1.state, ReconcilePullApplyRequest {
+        account_email: "alex@sift.mail"
+        fetched_threads: [
+            make_raw_thread("gm-m-10", "h-10-2", 1798360001000, ["INBOX"]),
+            make_raw_thread("gm-m-520", "h-520-2", 1798360002000, ["INBOX", "STARRED"]),
+            make_raw_thread("gm-brand-new", "h-new-1", 1798360003000, ["INBOX", "UNREAD"]),
+        ]
+        baselines: move applied1.baseline_updates
+        now_ms: 1798360005000
+        is_initial_chunk: false
+        silent: true
+    })
+    assert applied2.changed
+    assert applied2.new_inbox_count == 1
+    assert applied2.state.threads.len() == 551
+}
+
+test "external archive preserves star with pinned=false and in-flight local edits win" {
+    let base_app = AppState {
+        gmail_connected: true
+        account_email: "alex@sift.mail"
+        stack_rules: default_stack_rules()
+        threads: [
+            gmail_to_thread(make_raw_thread("gm-ext", "1", 1000, ["INBOX", "STARRED"])),
+            gmail_to_thread(make_raw_thread("gm-race", "1", 1000, ["INBOX", "UNREAD"])),
+        ]
+    }
+    let baselines: Vec<SyncBaseline> = [
+        SyncBaseline { thread_id: "gm-ext", remote_in_inbox: true, remote_unread: false, remote_starred: true, remote_history_id: "1" },
+        SyncBaseline { thread_id: "gm-race", remote_in_inbox: true, remote_unread: true, remote_starred: false, remote_history_id: "1" },
+    ]
+    // External missing check detects gm-ext and gm-race when absent
+    let plan = reconcile_plan_pull(base_app, ReconcilePullPlanRequest {
+        inbox_refs: []
+        baselines: baselines.clone()
+        inbox_truncated: false
+    })
+    assert plan.external_missing_ids.len() == 2
+
+    // User archives gm-race locally while pull is in flight!
+    let raced = apply_action(move base_app, Action { kind: "mark_done", thread_id: "gm-race" })
+    let applied = reconcile_apply_pull(move raced.state, ReconcilePullApplyRequest {
+        account_email: "alex@sift.mail"
+        fetched_threads: [
+            make_raw_thread("gm-ext", "2", 1000, ["STARRED"]),
+            make_raw_thread("gm-race", "1", 1000, ["INBOX", "UNREAD"]),
+        ]
+        baselines: move baselines
+        now_ms: 2000
+        silent: true
+    })
+    for t in applied.state.threads {
+        if t.id == "gm-ext" {
+            assert t.status == "done"
+            assert t.starred
+            assert !t.pinned
+        }
+        if t.id == "gm-race" {
+            assert t.status == "done"
+        }
+    }
+}
+
+test "looks_like_html, compose stats, initials, and snooze presets behave cleanly" {
+    assert looks_like_html("<html><body>Hi</body></html>")
+    assert looks_like_html("Hello<br/>World")
+    assert looks_like_html("<p>Paragraph</p>")
+    assert !looks_like_html("Plain email with https://example.com link.")
+    assert initials_of("Maya Lin") == "ML"
+    assert initials_of("Stripe") == "ST"
+    assert format_read_time(20) == "under 1 min read"
+    assert format_read_time(120) == "2 min read"
+    let cs = compute_compose_stats("hello world one two three")
+    assert cs.words == 5
+    assert cs.label == "5 words · under 1 min read"
+    let sp = compute_snooze_preset("later", 1000)
+    assert sp.label == "Today, 6:00 PM"
+    assert sp.snooze_until_ms == 1000 + 3 * 3600 * 1000
+}

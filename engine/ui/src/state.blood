@@ -1,0 +1,687 @@
+namespace sift_ui
+
+// Slim UI state, wire DTOs matching `sift_worker.wasm`, and Copy-only `UiMsg`.
+
+@derive(Copy, Eq, Show)
+pub enum Section {
+    Inbox,
+    Pinned,
+    Snoozed,
+    Done,
+    Sent,
+}
+
+pub fn Section.as_str(s: Section) -> str {
+    match s {
+        .Inbox => "inbox",
+        .Pinned => "pinned",
+        .Snoozed => "snoozed",
+        .Done => "done",
+        .Sent => "sent",
+    }
+}
+
+pub fn Section.title(s: Section) -> str {
+    match s {
+        .Inbox => "Inbox",
+        .Pinned => "Pinned",
+        .Snoozed => "Snoozed",
+        .Done => "Done",
+        .Sent => "Sent",
+    }
+}
+
+pub fn Section.from_str(s: str) -> Section {
+    if s == "pinned" { .Pinned }
+    else if s == "snoozed" { .Snoozed }
+    else if s == "done" { .Done }
+    else if s == "sent" { .Sent }
+    else { .Inbox }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModalKind {
+    None,
+    Cmd,
+    Snooze,
+    Compose,
+    Onboarding,
+    Settings,
+    Rules,
+    Shortcuts,
+    Install,
+}
+
+pub fn ModalKind.dialog_id(m: ModalKind) -> str {
+    match m {
+        .None => "",
+        .Cmd => "dialog-cmd",
+        .Snooze => "dialog-snooze",
+        .Compose => "dialog-compose",
+        .Onboarding => "dialog-onboarding",
+        .Settings => "dialog-gmail",
+        .Rules => "dialog-rules",
+        .Shortcuts => "dialog-shortcuts",
+        .Install => "dialog-install",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontChoice {
+    Sans,
+    Editorial,
+    Literary,
+    Mono,
+}
+
+pub fn FontChoice.as_str(f: FontChoice) -> str {
+    match f {
+        .Sans => "sans",
+        .Editorial => "editorial",
+        .Literary => "literary",
+        .Mono => "mono",
+    }
+}
+
+pub fn FontChoice.label(f: FontChoice) -> str {
+    match f {
+        .Sans => "Crisp Sans",
+        .Editorial => "Editorial",
+        .Literary => "Warm Serif",
+        .Mono => "Atelier Mono",
+    }
+}
+
+pub fn FontChoice.from_str(s: str) -> FontChoice {
+    if s == "editorial" { .Editorial }
+    else if s == "literary" { .Literary }
+    else if s == "mono" { .Mono }
+    else { .Sans }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccentChoice {
+    Pine,
+    Cobalt,
+    Terracotta,
+    Plum,
+    Ochre,
+    Graphite,
+}
+
+pub fn AccentChoice.as_str(a: AccentChoice) -> str {
+    match a {
+        .Pine => "pine",
+        .Cobalt => "cobalt",
+        .Terracotta => "terracotta",
+        .Plum => "plum",
+        .Ochre => "ochre",
+        .Graphite => "graphite",
+    }
+}
+
+pub fn AccentChoice.label(a: AccentChoice) -> str {
+    match a {
+        .Pine => "Pine",
+        .Cobalt => "Cobalt",
+        .Terracotta => "Terracotta",
+        .Plum => "Plum",
+        .Ochre => "Ochre",
+        .Graphite => "Graphite",
+    }
+}
+
+pub fn AccentChoice.from_str(s: str) -> AccentChoice {
+    if s == "cobalt" { .Cobalt }
+    else if s == "terracotta" { .Terracotta }
+    else if s == "plum" { .Plum }
+    else if s == "ochre" { .Ochre }
+    else if s == "graphite" { .Graphite }
+    else { .Pine }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnoozePreset {
+    Later,
+    Tomorrow,
+    Weekend,
+    NextWeek,
+}
+
+pub fn SnoozePreset.as_str(p: SnoozePreset) -> str {
+    match p {
+        .Later => "later",
+        .Tomorrow => "tomorrow",
+        .Weekend => "weekend",
+        .NextWeek => "nextweek",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EffectTag {
+    Clock,
+    ToastHide,
+    PendingSendCommit,
+    GoChordExpire,
+    FocusReply,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadRowDto {
+    pub id: str = ""
+    pub subject: str = ""
+    pub sender_name: str = ""
+    pub sender_email: str = ""
+    pub snippet: str = ""
+    pub status: str = "inbox"
+    pub pinned: bool = false
+    pub unread: bool = false
+    pub waiting_on: bool = false
+    pub snooze_label: str = ""
+    pub time_label: str = ""
+    pub day_group: str = "Today"
+    pub msg_count: u64 = 1
+    pub read_secs: u64 = 15
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StackGroupDto {
+    pub id: str = ""
+    pub rule_id: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub count: u64 = 0
+    pub unread_count: u64 = 0
+    pub expanded: bool = false
+    pub latest_time: str = ""
+    pub day_group: str = "Today"
+    pub threads: Vec<ThreadRowDto> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StreamEntryDto {
+    pub kind: str = "thread"
+    pub day_group: str = "Today"
+    pub thread: Option<ThreadRowDto> = Option.None
+    pub stack: Option<StackGroupDto> = Option.None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenMessageDto {
+    pub id: str = ""
+    pub from_name: str = ""
+    pub from_email: str = ""
+    pub to_email: str = ""
+    pub time_label: str = ""
+    pub is_me: bool = false
+    pub is_html: bool = false
+    pub body_len: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenThreadDto {
+    pub id: str = ""
+    pub subject: str = ""
+    pub sender_name: str = ""
+    pub sender_email: str = ""
+    pub status: str = "inbox"
+    pub pinned: bool = false
+    pub waiting_on: bool = false
+    pub snooze_label: str = ""
+    pub read_secs: u64 = 15
+    pub messages: Vec<OpenMessageDto> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerStatsDto {
+    pub engine: str = "Initializing…"
+    pub threads: u64 = 0
+    pub messages: u64 = 0
+    pub rules: u64 = 0
+    pub size_kb: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UiSnapshotDto {
+    pub section: str = "inbox"
+    pub search: str = ""
+    pub pinned_only: bool = false
+    pub counts: sift.SectionCounts = sift.SectionCounts {}
+    pub cleared_today: u64 = 0
+    pub total_inbox_read_secs: u64 = 0
+    pub pinned_threads: Vec<ThreadRowDto> = []
+    pub today_entries: Vec<StreamEntryDto> = []
+    pub yesterday_entries: Vec<StreamEntryDto> = []
+    pub this_week_entries: Vec<StreamEntryDto> = []
+    pub earlier_entries: Vec<StreamEntryDto> = []
+    pub flat_threads: Vec<ThreadRowDto> = []
+    pub stack_rules: Vec<sift.StackRule> = []
+    pub is_inbox_zero: bool = false
+    pub undo_label: str = ""
+    pub can_undo: bool = false
+    pub open_thread: Option<OpenThreadDto> = Option.None
+    pub gmail_connected: bool = false
+    pub account_email: str = ""
+    pub pending_reconcile_count: u64 = 0
+    pub stats: WorkerStatsDto = WorkerStatsDto {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PrefsDto {
+    pub colorScheme: str = "light dark"
+    pub font: str = "sans"
+    pub fontExplicit: bool = false
+    pub accent: str = "pine"
+    pub autoAdvance: bool = true
+    pub pinnedOnly: bool = false
+    pub expandedStacks: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InitDoneMsg {
+    pub gmail_connected: bool = false
+    pub account_email: str = ""
+    pub prefs: Option<PrefsDto> = Option.None
+    pub stats: WorkerStatsDto = WorkerStatsDto {}
+    pub pending_count: u64 = 0
+    pub live_session: bool = false
+    pub client_id: str = ""
+    pub origin_url: str = ""
+    pub is_mobile: bool = false
+    pub pwa_installed: bool = false
+    pub pwa_dismissed: bool = false
+    pub install_platform: str = "desktop"
+    pub onboarded: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SnapshotReplyMsg {
+    pub toast: str = ""
+    pub can_undo: bool = false
+    pub focus_thread_id: str = ""
+    pub open_thread_id: str = ""
+    pub focused_key: str = ""
+    pub exec_ms: str = "0.0 ms"
+    pub silent: bool = false
+    pub snapshot: UiSnapshotDto
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcileStatusMsg {
+    pub phase: str = "idle"
+    pub pending_count: u64 = 0
+    pub live_session: bool = false
+    pub archived_next_page_token: str = ""
+    pub archived_loaded: bool = false
+    pub error_msg: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PullAppliedMsg {
+    pub changed: bool = false
+    pub new_inbox_count: u64 = 0
+    pub silent: bool = true
+    pub is_progress_chunk: bool = false
+    pub loaded: u64 = 0
+    pub total: u64 = 0
+    pub archived_next_page_token: str = ""
+    pub archived_loaded: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GmailResultMsg {
+    pub ok: bool = false
+    pub source: str = "settings"
+    pub email: str = ""
+    pub error_msg: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchivedStateMsg {
+    pub loading: bool = false
+    pub loaded: bool = false
+    pub next_page_token: str = ""
+    pub toast: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SwipeMsg {
+    pub kind: str = "thread"
+    pub ids: Vec<str> = []
+    pub label: str = ""
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct PwaStateMsg {
+    pub installed: bool = false
+    pub dismissed: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum PendingSendKind {
+    None,
+    Reply,
+    ReplyAndDone,
+    Compose,
+}
+
+@derive(Eq, Show)
+pub struct VisibleThreadRef {
+    pub id: str = ""
+    pub sender_name: str = ""
+    pub subject: str = ""
+}
+
+@derive(Eq, Show)
+pub struct VisibleRowRef {
+    pub key: str = ""
+    pub is_stack: bool = false
+    pub target_id: str = ""
+}
+
+pub struct State {
+    pub ready: bool = false
+    pub now_ms: i64 = 1798432000000
+    pub is_mobile: bool = false
+
+    pub section: Section = Section.Inbox
+    pub search: str = ""
+    pub mobile_search_open: bool = false
+    pub pinned_only: bool = false
+    pub expanded_stacks: Vec<str> = []
+    pub open_thread_id: str = ""
+    pub focused_key: str = ""
+
+    pub counts: sift.SectionCounts = sift.SectionCounts {}
+    pub cleared_today: u64 = 0
+    pub total_inbox_read_secs: u64 = 0
+    pub pinned_threads: Vec<ThreadRowDto> = []
+    pub today_entries: Vec<StreamEntryDto> = []
+    pub yesterday_entries: Vec<StreamEntryDto> = []
+    pub this_week_entries: Vec<StreamEntryDto> = []
+    pub earlier_entries: Vec<StreamEntryDto> = []
+    pub flat_threads: Vec<ThreadRowDto> = []
+    pub stack_rules: Vec<sift.StackRule> = []
+    pub is_inbox_zero: bool = false
+    pub undo_label: str = ""
+    pub can_undo: bool = false
+    pub open_thread: Option<OpenThreadDto> = Option.None
+
+    // Flat lookup arrays populated from current snapshot (indexed by u32 in UiMsg).
+    pub row_refs: Vec<VisibleRowRef> = []
+    pub thread_refs: Vec<VisibleThreadRef> = []
+    pub stack_ids: Vec<str> = []
+
+    pub gmail_connected: bool = false
+    pub account_email: str = ""
+    pub gmail_live_session: bool = false
+    pub pending_reconcile_count: u64 = 0
+    pub sync_pill_busy: bool = false
+    pub archived_next_page_token: str = ""
+    pub archived_loaded: bool = false
+    pub archived_loading: bool = false
+    pub client_id: str = ""
+    pub onboarding_step: u8 = 1u8
+    pub onboarding_error: str = ""
+    pub onboarding_busy: bool = false
+    pub gmail_error: str = ""
+    pub gmail_busy: bool = false
+    pub origin_url: str = "https://gerard.space"
+
+    pub font: FontChoice = FontChoice.Sans
+    pub font_explicit: bool = false
+    pub accent: AccentChoice = AccentChoice.Pine
+    pub color_scheme: str = "light dark"
+    pub auto_advance: bool = true
+    pub last_exec_ms: str = "ready"
+    pub stats: WorkerStatsDto = WorkerStatsDto {}
+
+    pub pwa_installed: bool = false
+    pub pwa_dismissed: bool = false
+    pub install_platform: str = "desktop"
+
+    pub active_modal: ModalKind = ModalKind.None
+    pub cmd_query: str = ""
+    pub cmd_items: Vec<sift.CommandItem> = []
+    pub cmd_index: u32 = 0u32
+
+    pub snooze_target_id: str = ""
+    pub snooze_batch_ids: Vec<str> = []
+    pub snooze_target_label: str = ""
+
+    pub compose_to: str = ""
+    pub compose_subject: str = ""
+    pub compose_body: str = ""
+    pub quick_reply_body: str = ""
+
+    pub custom_rule_open: bool = false
+    pub custom_rule_name: str = ""
+    pub custom_rule_sender: str = ""
+    pub custom_rule_subject: str = ""
+    pub custom_rule_min: str = "1"
+    pub custom_rule_unsub: bool = false
+
+    pub toast_visible: bool = false
+    pub toast_msg: str = ""
+    pub toast_can_undo: bool = false
+    pub toast_timer_id: u32 = 0u32
+
+    pub pending_send_kind: PendingSendKind = PendingSendKind.None
+    pub pending_send_tid: str = ""
+    pub pending_send_to: str = ""
+    pub pending_send_subj: str = ""
+    pub pending_send_body: str = ""
+    pub pending_send_timer_id: u32 = 0u32
+
+    pub go_chord_active: bool = false
+    pub go_chord_timer_id: u32 = 0u32
+    pub is_scrolling: bool = false
+    pub deferred_refresh: bool = false
+
+    pub effects: web.EffectTable<EffectTag> = web.EffectTable.new<EffectTag>()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Noop,
+    SetSection(Section),
+    TogglePinFilter,
+    SearchInput,
+    OpenMobileSearch,
+    CloseMobileSearch,
+    OpenThread(u32),
+    RowPin(u32),
+    RowSnooze(u32),
+    RowDone(u32),
+    ToggleStack(u32),
+    CloseReader,
+    ReaderPrev,
+    ReaderNext,
+    ReaderPin,
+    ReaderSnooze,
+    ReaderWait,
+    ReaderDone,
+    QuickReplyInput,
+    QuickReplySubmit,
+    QuickReplyAndDone,
+    QuickReplyKeyDown,
+    LoadMoreArchive,
+    SearchGmailArchive,
+    ZenReset,
+    ToastUndo,
+    ToastSendNow,
+    SyncPillClick,
+    OpenCmd,
+    CmdInput,
+    CmdKeyDown,
+    CmdPick(u32),
+    SnoozePick(SnoozePreset),
+    OpenCompose,
+    ComposeToInput,
+    ComposeSubjectInput,
+    ComposeBodyInput,
+    ComposeBodyKeyDown,
+    ComposeDiscard,
+    ComposeSubmit,
+    OpenOnboarding,
+    OnboardingNext,
+    OnboardingBack,
+    OnboardingDismiss,
+    OnboardingClientIdInput,
+    OnboardingCopyOrigin,
+    OnboardingSubmit,
+    OpenSettings,
+    FontPick(FontChoice),
+    AccentPick(AccentChoice),
+    ToggleTheme,
+    ToggleAutoAdvance,
+    SettingsClientIdInput,
+    SettingsGmailSubmit,
+    ResetDemo,
+    OpenRules,
+    RuleToggle(u32),
+    RuleDelete(u32),
+    RuleNameChange(u32),
+    RuleWindowChange(u32),
+    RuleMinChange(u32),
+    RuleSenderChange(u32),
+    RuleSubjectChange(u32),
+    OpenCustomRuleForm,
+    CancelCustomRuleForm,
+    CustomRuleNameInput,
+    CustomRuleSenderInput,
+    CustomRuleSubjectInput,
+    CustomRuleMinInput,
+    CustomRuleUnsubToggle,
+    CustomRuleSubmit,
+    ResetRules,
+    OpenShortcuts,
+    TriggerInstallPwa,
+    DismissInstallBanner,
+    CloseModal,
+}
+
+pub fn thread_by_id(s: State, id: str) -> Option<view ThreadRowDto> {
+    for t in s.pinned_threads {
+        if t.id == id { return .Some(t) }
+    }
+    for e in s.today_entries {
+        if e.thread is .Some(t) && t.id == id { return .Some(t) }
+        if e.stack is .Some(st) {
+            for t in st.threads {
+                if t.id == id { return .Some(t) }
+            }
+        }
+    }
+    for e in s.yesterday_entries {
+        if e.thread is .Some(t) && t.id == id { return .Some(t) }
+        if e.stack is .Some(st) {
+            for t in st.threads {
+                if t.id == id { return .Some(t) }
+            }
+        }
+    }
+    for e in s.this_week_entries {
+        if e.thread is .Some(t) && t.id == id { return .Some(t) }
+        if e.stack is .Some(st) {
+            for t in st.threads {
+                if t.id == id { return .Some(t) }
+            }
+        }
+    }
+    for e in s.earlier_entries {
+        if e.thread is .Some(t) && t.id == id { return .Some(t) }
+        if e.stack is .Some(st) {
+            for t in st.threads {
+                if t.id == id { return .Some(t) }
+            }
+        }
+    }
+    for t in s.flat_threads {
+        if t.id == id { return .Some(t) }
+    }
+    .None
+}
+
+pub fn selected_thread_id(s: State) -> str {
+    if !s.open_thread_id.is_empty() { return s.open_thread_id.clone() }
+    if s.focused_key.starts_with("thread:") {
+        let len = s.focused_key.len()
+        if len > 7 { return s.focused_key[7..len].clone() }
+    }
+    ""
+}
+
+pub fn adjacent_thread_index(s: State, current_id: str, dir: i32) -> Option<u32> {
+    if current_id.is_empty() || s.thread_refs.is_empty() { return .None }
+    let idx: i64 = -1
+    for i in 0..s.thread_refs.len() {
+        if s.thread_refs[i].id == current_id {
+            idx = i.to_i64()
+            break
+        }
+    }
+    if idx < 0 { return .None }
+    let target = idx + dir.to_i64()
+    if target < 0 || target >= s.thread_refs.len().to_i64() { return .None }
+    .Some(target.to_u32())
+}
+
+pub fn adjacent_thread_id_fallback(s: State, current_id: str, dir: i32) -> str {
+    if adjacent_thread_index(s, current_id, dir) is .Some(i) {
+        return s.thread_refs[i.to_u64()].id.clone()
+    }
+    if adjacent_thread_index(s, current_id, -dir) is .Some(i) {
+        return s.thread_refs[i.to_u64()].id.clone()
+    }
+    ""
+}
+
+pub fn rebuild_index_tables(mut s: State) {
+    s.row_refs = []
+    s.thread_refs = []
+    s.stack_ids = []
+    if s.section == .Inbox {
+        for t in s.pinned_threads {
+            let key = "thread:${t.id}"
+            s.row_refs.push(VisibleRowRef { key, is_stack: false, target_id: t.id.clone() })
+            s.thread_refs.push(VisibleThreadRef { id: t.id.clone(), sender_name: t.sender_name.clone(), subject: t.subject.clone() })
+        }
+        collect_entry_indices(s.today_entries.view_of(), mut s.row_refs, mut s.thread_refs, mut s.stack_ids)
+        collect_entry_indices(s.yesterday_entries.view_of(), mut s.row_refs, mut s.thread_refs, mut s.stack_ids)
+        collect_entry_indices(s.this_week_entries.view_of(), mut s.row_refs, mut s.thread_refs, mut s.stack_ids)
+        collect_entry_indices(s.earlier_entries.view_of(), mut s.row_refs, mut s.thread_refs, mut s.stack_ids)
+    } else {
+        for t in s.flat_threads {
+            let key = "thread:${t.id}"
+            s.row_refs.push(VisibleRowRef { key, is_stack: false, target_id: t.id.clone() })
+            s.thread_refs.push(VisibleThreadRef { id: t.id.clone(), sender_name: t.sender_name.clone(), subject: t.subject.clone() })
+        }
+    }
+}
+
+priv fn collect_entry_indices(
+    entries: [StreamEntryDto],
+    mut rows: Vec<VisibleRowRef>,
+    mut threads: Vec<VisibleThreadRef>,
+    mut stacks: Vec<str>,
+) {
+    for e in entries {
+        if e.kind == "stack" {
+            if e.stack is .Some(st) {
+                stacks.push(st.id.clone())
+                rows.push(VisibleRowRef { key: "stack:${st.id}", is_stack: true, target_id: st.id.clone() })
+                if st.expanded {
+                    for t in st.threads {
+                        rows.push(VisibleRowRef { key: "thread:${t.id}", is_stack: false, target_id: t.id.clone() })
+                        threads.push(VisibleThreadRef { id: t.id.clone(), sender_name: t.sender_name.clone(), subject: t.subject.clone() })
+                    }
+                }
+            }
+        } else if e.thread is .Some(t) {
+            rows.push(VisibleRowRef { key: "thread:${t.id}", is_stack: false, target_id: t.id.clone() })
+            threads.push(VisibleThreadRef { id: t.id.clone(), sender_name: t.sender_name.clone(), subject: t.subject.clone() })
+        }
+    }
+}

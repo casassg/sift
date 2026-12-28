@@ -1,0 +1,535 @@
+namespace sift_ui
+
+// Stream list (keyed swipeable rows & button-free stacks) and Reader pane with DOMPurify body hook.
+
+priv fn lookup_thread_idx(s: State, id: str) -> u32 {
+    for i in 0..s.thread_refs.len() {
+        if s.thread_refs[i].id == id { return i.to_u32() }
+    }
+    0u32
+}
+
+priv fn lookup_stack_idx(s: State, id: str) -> u32 {
+    for i in 0..s.stack_ids.len() {
+        if s.stack_ids[i] == id { return i.to_u32() }
+    }
+    0u32
+}
+
+priv fn draw_thread_row(s: State, t: ThreadRowDto, row_idx: u64, mut v: web.View<Msg>) {
+    let tidx = lookup_thread_idx(s, t.id)
+    let key = "thread:${t.id}"
+    let is_focused = s.focused_key == key
+    let is_open = s.open_thread_id == t.id
+    let below_fold = row_idx >= 12
+    let item_cls = if below_fold { "SwipeableList-item is-below-fold" } else { "SwipeableList-item" }
+    let row_cls = "mail-row"
+    if t.unread { row_cls = "$row_cls is-unread" }
+    if is_focused { row_cls = "$row_cls is-focused" }
+    if is_open { row_cls = "$row_cls is-open" }
+
+    v.div { v =>
+        v.key("sw:${t.id}")
+        v.class(item_cls)
+        v.hook("swipe-item")
+        v.data("swipe-kind", "thread")
+        v.data("swipe-ids", t.id)
+        v.data("swipe-label", t.subject)
+        v.div { v =>
+            v.class("SwipeableList-track")
+            v.div { v =>
+                v.class("SwipeableList-content")
+                v.div { v =>
+                    v.class(row_cls)
+                    v.data("row-key", key)
+                    v.data("thread-id", t.id)
+                    v.role("button")
+                    v.tabindex("0")
+                    v.on_click(.OpenThread(tidx))
+
+                    v.span { v => v.class("unread-indicator"); v.aria_hidden() }
+                    v.span { v =>
+                        v.class("row-sender")
+                        v.text(t.sender_name)
+                        if t.msg_count > 1 {
+                            v.span { v => v.class("msg-count-badge"); v.text("${t.msg_count}") }
+                        }
+                    }
+                    v.span { v =>
+                        v.class("row-content")
+                        v.span { v => v.class("row-subject"); v.text(t.subject) }
+                        v.span { v => v.class("row-snippet"); v.text(t.snippet) }
+                    }
+                    v.span { v =>
+                        v.class("row-meta")
+                        if t.status == "snoozed" && !t.snooze_label.is_empty() {
+                            v.span { v => v.class("row-snooze-tag"); v.text(t.snooze_label) }
+                        } else {
+                            v.span { v => v.class("row-time"); v.text(t.time_label) }
+                        }
+                        v.span { v =>
+                            v.class("row-actions")
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class(if t.pinned { "row-act-btn act-pin is-pinned" } else { "row-act-btn act-pin" })
+                                v.title_attr(if t.pinned { "Unpin" } else { "Pin" })
+                                v.aria_label("Pin")
+                                v.on_click(.RowPin(tidx))
+                                icon_pin("14", mut v)
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("row-act-btn act-snooze")
+                                v.title_attr("Snooze")
+                                v.aria_label("Snooze")
+                                v.on_click(.RowSnooze(tidx))
+                                icon_clock("14", mut v)
+                            }
+                            let is_done = t.status == "done"
+                            let done_title = if is_done { "Move to Inbox" } else { "Mark done" }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("row-act-btn act-done")
+                                v.title_attr(done_title)
+                                v.aria_label(done_title)
+                                v.on_click(.RowDone(tidx))
+                                if is_done { icon_inbox("14", mut v) } else { icon_check("14", "2.1", mut v) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn join_thread_ids(threads: [ThreadRowDto]) -> str {
+    let parts: Vec<str> = []
+    for t in threads { parts.push(t.id.clone()) }
+    std.text.join(parts, ",")
+}
+
+priv fn collect_entry_ids_csv(entries: [StreamEntryDto]) -> str {
+    let parts: Vec<str> = []
+    for e in entries {
+        if e.thread is .Some(t) {
+            parts.push(t.id.clone())
+        } else if e.stack is .Some(st) {
+            for t in st.threads { parts.push(t.id.clone()) }
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn draw_stack_row(s: State, st: StackGroupDto, mut row_counter: u64, mut v: web.View<Msg>) {
+    let sidx = lookup_stack_idx(s, st.id)
+    let key = "stack:${st.id}"
+    let is_focused = s.focused_key == key
+    let below_fold = row_counter >= 12
+    row_counter += 1
+    let item_cls = if below_fold { "SwipeableList-item is-below-fold" } else { "SwipeableList-item" }
+    let row_cls = "stack-row"
+    if st.unread_count > 0 { row_cls = "$row_cls is-unread" }
+    if is_focused { row_cls = "$row_cls is-focused" }
+    let ids_csv = join_thread_ids(st.threads.view_of())
+
+    v.div { v =>
+        v.key("sw-stack:${st.id}")
+        v.class(if st.expanded { "stack-wrap is-expanded" } else { "stack-wrap" })
+        v.div { v =>
+            v.class(item_cls)
+            v.hook("swipe-item")
+            v.data("swipe-kind", "stack")
+            v.data("swipe-ids", ids_csv)
+            v.data("swipe-label", st.title)
+            v.div { v =>
+                v.class("SwipeableList-track")
+                v.div { v =>
+                    v.class("SwipeableList-content")
+                    v.div { v =>
+                        v.class(row_cls)
+                        v.data("row-key", key)
+                        v.role("button")
+                        v.tabindex("0")
+                        v.on_click(.ToggleStack(sidx))
+                        v.span { v => v.class("stack-chevron"); v.aria_hidden(); icon_chevron_right("14", mut v) }
+                        v.span { v =>
+                            v.class("stack-title-cell")
+                            v.span { v => v.class("stack-title-text"); v.text(st.title) }
+                            v.span { v => v.class("stack-count"); v.text("${st.count}") }
+                        }
+                        v.span { v => v.class("stack-subtitle"); v.text(st.subtitle) }
+                        v.span { v =>
+                            v.class("stack-right")
+                            v.span { v => v.class("row-time stack-time"); v.text(st.latest_time) }
+                        }
+                    }
+                }
+            }
+        }
+        if st.expanded {
+            v.div { v =>
+                v.class("stack-children")
+                for t in st.threads {
+                    draw_thread_row(s, t, row_counter, mut v)
+                    row_counter += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_group_header(title: str, pinned: bool, swipe_ids: str, mut v: web.View<Msg>) {
+    if !swipe_ids.is_empty() {
+        v.div { v =>
+            v.key("sw-sec:$title")
+            v.class("SwipeableList-item is-section-swipe")
+            v.hook("swipe-item")
+            v.data("swipe-kind", "section")
+            v.data("swipe-ids", swipe_ids)
+            v.data("swipe-label", title)
+            v.div { v =>
+                v.class("SwipeableList-track")
+                v.div { v =>
+                    v.class("SwipeableList-content")
+                    v.div { v =>
+                        v.class("group-header")
+                        v.span { v =>
+                            v.class(if pinned { "group-title is-pinned" } else { "group-title" })
+                            if pinned { icon_pin("14", mut v) }
+                            v.text(title)
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        v.div { v =>
+            v.class("group-header")
+            v.span { v =>
+                v.class(if pinned { "group-title is-pinned" } else { "group-title" })
+                if pinned { icon_pin("14", mut v) }
+                v.text(title)
+            }
+        }
+    }
+}
+
+priv fn draw_entry_group(s: State, title: str, entries: [StreamEntryDto], mut row_counter: u64, mut v: web.View<Msg>) {
+    if entries.len() == 0 { return }
+    let swipe_ids = collect_entry_ids_csv(entries)
+    v.section { v =>
+        v.key("grp:$title")
+        v.class("group-block")
+        draw_group_header(title, false, swipe_ids, mut v)
+        v.div { v =>
+            v.class("row-list")
+            for entry in entries {
+                if entry.kind == "stack" {
+                    if entry.stack is .Some(st) {
+                        draw_stack_row(s, st, mut row_counter, mut v)
+                    }
+                } else if entry.thread is .Some(t) {
+                    draw_thread_row(s, t, row_counter, mut v)
+                    row_counter += 1
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_stream_pane(s: State, mut v: web.View<Msg>) {
+    v.main_el { v =>
+        v.class("stream-pane")
+        v.id("stream-pane")
+        v.aria_label("Messages")
+
+        v.div { v =>
+            v.class("stream-inner")
+            v.id("stream-list")
+            v.hook("scroll-opt")
+
+            if !s.ready {
+                v.div { v => v.class("empty-state"); v.text("Opening mailbox…") }
+                return
+            }
+
+            if s.is_inbox_zero {
+                let note = if s.cleared_today > 0 {
+                    let noun = if s.cleared_today == 1 { "thread" } else { "threads" }
+                    "You cleared ${s.cleared_today} $noun today. Everything else is safely snoozed or done."
+                } else {
+                    "Nothing waiting in your inbox right now."
+                }
+                v.div { v =>
+                    v.class("zen-state")
+                    v.div { v => v.class("zen-mark"); icon_check("22", "2.1", mut v) }
+                    v.h2 { v => v.text("Your desk is clear") }
+                    v.p { v => v.text(note) }
+                    v.div { v =>
+                        v.style_attr("display:flex;gap:10px;")
+                        v.button { v => v.type_attr("button"); v.class("btn-primary"); v.on_click(.OpenCompose); v.text("New message") }
+                        v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.ZenReset); v.text("Restore sample mail") }
+                    }
+                }
+                return
+            }
+
+            let row_counter: u64 = 0
+            if s.section == .Inbox {
+                if !s.pinned_threads.is_empty() {
+                    v.section { v =>
+                        v.key("grp:Pinned")
+                        v.class("group-block")
+                        draw_group_header("Pinned", true, "", mut v)
+                        v.div { v =>
+                            v.class("row-list")
+                            for t in s.pinned_threads {
+                                draw_thread_row(s, t, row_counter, mut v)
+                                row_counter += 1
+                            }
+                        }
+                    }
+                }
+                draw_entry_group(s, "Today", s.today_entries.view_of(), mut row_counter, mut v)
+                draw_entry_group(s, "Yesterday", s.yesterday_entries.view_of(), mut row_counter, mut v)
+                draw_entry_group(s, "This week", s.this_week_entries.view_of(), mut row_counter, mut v)
+                draw_entry_group(s, "Earlier", s.earlier_entries.view_of(), mut row_counter, mut v)
+                if s.row_refs.is_empty() {
+                    v.div { v => v.class("empty-state"); v.text("No matching messages.") }
+                }
+            } else {
+                if !s.flat_threads.is_empty() {
+                    v.section { v =>
+                        v.key("grp:${s.section.title()}")
+                        v.class("group-block")
+                        draw_group_header(s.section.title(), false, "", mut v)
+                        v.div { v =>
+                            v.class("row-list")
+                            for t in s.flat_threads {
+                                draw_thread_row(s, t, row_counter, mut v)
+                                row_counter += 1
+                            }
+                        }
+                    }
+                } else {
+                    v.div { v => v.class("empty-state"); v.text("Nothing in ${s.section.title()}.") }
+                }
+
+                if s.section == .Done && s.gmail_connected {
+                    v.div { v =>
+                        v.class("archive-footer")
+                        let q = s.search.trim()
+                        if !q.is_empty() {
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost")
+                                v.id("btn-search-gmail-archive")
+                                v.disabled(s.archived_loading)
+                                v.on_click(.SearchGmailArchive)
+                                v.text(if s.archived_loading { "Searching Gmail archive…" } else { "Search all Gmail archive for “$q”" })
+                            }
+                        } else if s.archived_loading {
+                            v.span { v => v.class("archive-footer-note"); v.text("Loading archived mail from Gmail…") }
+                        } else if !s.archived_loaded || !s.archived_next_page_token.is_empty() {
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost")
+                                v.id("btn-load-more-archive")
+                                v.on_click(.LoadMoreArchive)
+                                v.text(if s.archived_loaded { "Load older archived mail" } else { "Sync archived mail from Gmail" })
+                            }
+                        } else {
+                            v.span { v => v.class("archive-footer-note"); v.text("All archived mail loaded") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_reader_pane(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("reader-pane")
+        v.id("reader-pane")
+        v.aria_label("Conversation")
+        let .Some(th) = s.open_thread else {
+            v.hidden(true)
+            return
+        }
+        let prev_opt = adjacent_thread_index(s, th.id, -1)
+        let next_opt = adjacent_thread_index(s, th.id, 1)
+        let prev_title = match prev_opt {
+            .Some(i) => "Previous: ${s.thread_refs[i.to_u64()].sender_name} (K)",
+            .None => "First email",
+        }
+        let next_title = match next_opt {
+            .Some(i) => "Next: ${s.thread_refs[i.to_u64()].sender_name} (J)",
+            .None => "Last email",
+        }
+
+        v.div { v =>
+            v.class("reader-header")
+            v.div { v =>
+                v.class("reader-nav-group")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("icon-btn")
+                    v.id("btn-close-reader")
+                    v.aria_label("Back to list")
+                    v.on_click(.CloseReader)
+                    icon_arrow_left("18", mut v)
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("icon-btn reader-nav-btn desktop-only")
+                    v.id("btn-reader-prev")
+                    v.aria_label("Previous email")
+                    v.title_attr(prev_title)
+                    v.disabled(prev_opt is .None)
+                    v.on_click(.ReaderPrev)
+                    icon_chevron_left("16", mut v)
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("icon-btn reader-nav-btn desktop-only")
+                    v.id("btn-reader-next")
+                    v.aria_label("Next email")
+                    v.title_attr(next_title)
+                    v.disabled(next_opt is .None)
+                    v.on_click(.ReaderNext)
+                    icon_chevron_right("16", mut v)
+                }
+            }
+            v.div { v =>
+                v.class("reader-actions")
+                v.id("reader-actions")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class(if th.pinned { "reader-act-pill is-pinned" } else { "reader-act-pill" })
+                    v.on_click(.ReaderPin)
+                    icon_pin("14", mut v)
+                    v.span { v => v.text(if th.pinned { "Pinned" } else { "Pin" }) }
+                    v.kbd { v => v.class("desktop-only"); v.text("S") }
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("reader-act-pill")
+                    v.on_click(.ReaderSnooze)
+                    icon_clock("14", mut v)
+                    v.span { v => v.text("Snooze") }
+                    v.kbd { v => v.class("desktop-only"); v.text("B") }
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class(if th.waiting_on { "reader-act-pill desktop-only is-pinned" } else { "reader-act-pill desktop-only" })
+                    v.title_attr("Track in Waiting on stack")
+                    v.on_click(.ReaderWait)
+                    icon_waiting("14", mut v)
+                    v.span { v => v.text(if th.waiting_on { "Waiting" } else { "Wait" }) }
+                    v.kbd { v => v.text("W") }
+                }
+                let is_done = th.status == "done"
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("reader-act-pill is-done-cta")
+                    v.on_click(.ReaderDone)
+                    if is_done { icon_inbox("14", mut v) } else { icon_check("14", "2.1", mut v) }
+                    v.span { v => v.text(if is_done { "To Inbox" } else { "Done" }) }
+                    v.kbd { v => v.class("desktop-only"); v.text("E") }
+                }
+            }
+        }
+
+        v.div { v =>
+            v.class("reader-body-stage")
+            v.id("reader-body-stage")
+            v.div { v => v.class("reader-swipe-pill"); v.id("reader-swipe-pill"); v.aria_hidden() }
+            v.div { v =>
+                v.class("reader-body")
+                v.id("reader-body")
+                v.hook("reader-swipe")
+                v.h2 { v => v.class("reader-subject"); v.text(th.subject) }
+                let msg_count = th.messages.len()
+                let count_text = if msg_count == 1 { "1 message" } else { "$msg_count messages" }
+                let read_text = sift.format_read_time(th.read_secs)
+                let note = if th.status == "snoozed" && !th.snooze_label.is_empty() {
+                    " — snoozed until ${th.snooze_label}"
+                } else if th.waiting_on {
+                    " — in Waiting on stack"
+                } else {
+                    ""
+                }
+                v.div { v => v.class("reader-submeta"); v.text("$count_text, $read_text$note") }
+
+                for i in 0..th.messages.len() {
+                    let m = th.messages[i]
+                    let card_cls = if i >= 2 { "message-card is-below-fold" } else { "message-card" }
+                    let msg_key = "${th.id}:${m.id}:${m.body_len}"
+                    v.article { v =>
+                        v.key("card:${m.id}")
+                        v.class(card_cls)
+                        v.div { v =>
+                            v.class("message-meta")
+                            v.span { v =>
+                                v.class(if m.is_me { "avatar-circle is-me" } else { "avatar-circle" })
+                                v.text(sift.initials_of(m.from_name))
+                            }
+                            v.div { v =>
+                                v.class("message-sender-info")
+                                v.span { v => v.class("message-sender-name"); v.text(m.from_name) }
+                                v.span { v => v.class("message-sender-addr"); v.text(m.from_email) }
+                            }
+                            v.span { v => v.class("message-time"); v.text(m.time_label) }
+                        }
+                        v.div { v =>
+                            v.key("mb:$msg_key")
+                            v.class(if m.is_html { "message-html" } else { "message-text" })
+                            v.data("msg-key", msg_key)
+                            v.data("is-html", if m.is_html { "1" } else { "0" })
+                            v.ignore_children()
+                            v.hook("email-body")
+                        }
+                    }
+                }
+            }
+        }
+
+        v.form { v =>
+            v.class("quick-reply")
+            v.id("quick-reply-form")
+            v.on_submit(.QuickReplySubmit)
+            v.textarea { v =>
+                v.id("quick-reply-input")
+                v.attr("rows", "2")
+                v.placeholder("Write a reply…")
+                v.aria_label("Reply to conversation")
+                v.value_prop(s.quick_reply_body)
+                v.on_input(.QuickReplyInput)
+                v.on_keydown(.QuickReplyKeyDown)
+            }
+            v.div { v =>
+                v.class("quick-reply-bar")
+                v.span { v => v.class("quick-reply-hint"); v.id("quick-reply-to"); v.text("Reply to ${th.sender_name}") }
+                v.div { v =>
+                    v.class("quick-reply-btns")
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-subtle-sm")
+                        v.id("btn-reply-done")
+                        v.title_attr("Send reply and mark done (⌘⇧↵)")
+                        v.on_click(.QuickReplyAndDone)
+                        v.text("Send & done")
+                    }
+                    v.button { v =>
+                        v.type_attr("submit")
+                        v.class("btn-primary-sm")
+                        v.id("btn-send-reply")
+                        v.text("Send")
+                    }
+                }
+            }
+        }
+    }
+}

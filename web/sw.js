@@ -1,16 +1,16 @@
-const CACHE_NAME = 'sift-pwa-v15';
+const CACHE_NAME = 'sift-pwa-v17';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
-  './app.js',
   './config.js',
-  './sqlite-cache.js',
-  './wasm-bridge.js',
+  './sift-hooks.js',
   './gmail-adapter.js',
-  './sift_engine.wasm',
-  './vendor/sql-wasm.js',
-  './vendor/sql-wasm.wasm',
+  './gmail-reconciler.js',
+  './mailbox-worker.js',
+  './sift_ui.wasm',
+  './sift_worker.wasm',
+  './vendor/blood-dom.min.js',
   './vendor/purify.es.mjs',
   './manifest.webmanifest',
   './icon.svg',

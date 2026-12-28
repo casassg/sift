@@ -1,0 +1,1314 @@
+namespace sift_ui
+
+// Complete Blood UI reducer, host-port bridge, 5s undo-send, and Gmail/Superhuman shortcuts.
+
+@derive(std.Json, Eq, Show)
+priv struct HostCmdQuery {
+    cmd: str = "query"
+    query: sift.ViewQuery
+    open_thread_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HostCmdDispatch {
+    cmd: str = "dispatch"
+    action: sift.Action
+    query: sift.ViewQuery
+    auto_advance: bool = true
+    is_mobile: bool = false
+    open_thread_id: str = ""
+    upcoming_id: str = ""
+    section: str = "inbox"
+    now_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HostCmdCommands {
+    cmd: str = "commands"
+    query: sift.CommandQuery
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HostCmdSavePrefs {
+    cmd: str = "save_prefs"
+    prefs: PrefsDto
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HostCmdSimple {
+    cmd: str
+    value: str = ""
+    source: str = ""
+    interactive: bool = true
+}
+
+priv fn push_host(mut cmds: web.Cmds<Msg>, json: str) {
+    cmds.port("sift-host-port", json)
+}
+
+priv fn current_query(s: State) -> sift.ViewQuery {
+    sift.ViewQuery {
+        section: s.section.as_str()
+        search: s.search.clone()
+        pinned_only: s.pinned_only
+        expanded_stacks: s.expanded_stacks.clone()
+        now_ms: s.now_ms
+    }
+}
+
+priv fn send_query(s: State, mut cmds: web.Cmds<Msg>) {
+    push_host(mut cmds, std.json.encode(HostCmdQuery {
+        query: current_query(s)
+        open_thread_id: s.open_thread_id.clone()
+    }))
+}
+
+priv fn send_dispatch(s: State, action: sift.Action, dir: i32, mut cmds: web.Cmds<Msg>) {
+    let upcoming = if !s.open_thread_id.is_empty() {
+        adjacent_thread_id_fallback(s, s.open_thread_id, dir)
+    } else {
+        ""
+    }
+    push_host(mut cmds, std.json.encode(HostCmdDispatch {
+        action: action.clone()
+        query: current_query(s)
+        auto_advance: s.auto_advance
+        is_mobile: s.is_mobile
+        open_thread_id: s.open_thread_id.clone()
+        upcoming_id: upcoming
+        section: s.section.as_str()
+        now_ms: s.now_ms
+    }))
+}
+
+priv fn send_commands_query(s: State, mut cmds: web.Cmds<Msg>) {
+    push_host(mut cmds, std.json.encode(HostCmdCommands {
+        query: sift.CommandQuery {
+            query: s.cmd_query.clone()
+            selected_thread_id: selected_thread_id(s)
+            active_section: s.section.as_str()
+        }
+    }))
+}
+
+priv fn save_prefs(s: State, mut cmds: web.Cmds<Msg>) {
+    let prefs = PrefsDto {
+        colorScheme: s.color_scheme.clone()
+        font: s.font.as_str()
+        fontExplicit: s.font_explicit
+        accent: s.accent.as_str()
+        autoAdvance: s.auto_advance
+        pinnedOnly: s.pinned_only
+        expandedStacks: s.expanded_stacks.clone()
+    }
+    push_host(mut cmds, std.json.encode(HostCmdSavePrefs { prefs: move prefs }))
+}
+
+priv fn show_toast(mut s: State, msg: str, can_undo: bool, mut cmds: web.Cmds<Msg>) {
+    if s.pending_send_kind != .None { return }
+    s.toast_msg = msg.clone()
+    s.toast_can_undo = can_undo
+    s.toast_visible = true
+    if s.toast_timer_id != 0u32 {
+        let _ = s.effects.cancel(s.toast_timer_id)
+    }
+    let tid = s.effects.once(.ToastHide)
+    s.toast_timer_id = tid
+    cmds.timeout(tid, 4200u32)
+}
+
+priv struct PendingSendSpec {
+    kind: PendingSendKind
+    label: str
+    tid: str
+    to_email: str
+    subj: str
+    body: str
+}
+
+priv fn schedule_pending_send(mut s: State, spec: PendingSendSpec, mut cmds: web.Cmds<Msg>) {
+    if s.pending_send_kind != .None {
+        commit_pending_send(mut s, mut cmds)
+    }
+    s.pending_send_kind = spec.kind
+    s.pending_send_tid = spec.tid.clone()
+    s.pending_send_to = spec.to_email.clone()
+    s.pending_send_subj = spec.subj.clone()
+    s.pending_send_body = spec.body.clone()
+    s.toast_msg = spec.label.clone()
+    s.toast_can_undo = true
+    s.toast_visible = true
+    if s.toast_timer_id != 0u32 {
+        let _ = s.effects.cancel(s.toast_timer_id)
+        s.toast_timer_id = 0u32
+    }
+    if s.pending_send_timer_id != 0u32 {
+        let _ = s.effects.cancel(s.pending_send_timer_id)
+    }
+    let timer_id = s.effects.once(.PendingSendCommit)
+    s.pending_send_timer_id = timer_id
+    cmds.timeout(timer_id, 5000u32)
+}
+
+priv fn commit_pending_send(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let kind = s.pending_send_kind
+    if kind == .None { return }
+    let tid = s.pending_send_tid.clone()
+    let to_email = s.pending_send_to.clone()
+    let subj = s.pending_send_subj.clone()
+    let body = s.pending_send_body.clone()
+    if s.pending_send_timer_id != 0u32 {
+        let _ = s.effects.cancel(s.pending_send_timer_id)
+        s.pending_send_timer_id = 0u32
+    }
+    s.pending_send_kind = .None
+    s.pending_send_tid = ""
+    s.pending_send_to = ""
+    s.pending_send_subj = ""
+    s.pending_send_body = ""
+    s.toast_visible = false
+    match kind {
+        .Reply => send_dispatch(s, sift.Action { kind: "reply_thread", thread_id: tid, body, now_ms: s.now_ms }, 1, mut cmds),
+        .ReplyAndDone => send_dispatch(s, sift.Action { kind: "reply_and_done", thread_id: tid, body, now_ms: s.now_ms }, 1, mut cmds),
+        .Compose => send_dispatch(s, sift.Action { kind: "compose_thread", to_email, subject: subj, body, now_ms: s.now_ms }, 1, mut cmds),
+        .None => {},
+    }
+}
+
+priv fn cancel_pending_send(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let kind = s.pending_send_kind
+    if kind == .None { return }
+    let tid = s.pending_send_tid.clone()
+    let to_email = s.pending_send_to.clone()
+    let subj = s.pending_send_subj.clone()
+    let body = s.pending_send_body.clone()
+    if s.pending_send_timer_id != 0u32 {
+        let _ = s.effects.cancel(s.pending_send_timer_id)
+        s.pending_send_timer_id = 0u32
+    }
+    s.pending_send_kind = .None
+    s.pending_send_tid = ""
+    s.pending_send_to = ""
+    s.pending_send_subj = ""
+    s.pending_send_body = ""
+    match kind {
+        .Compose => {
+            s.compose_to = to_email
+            s.compose_subject = subj
+            s.compose_body = body
+            open_modal(mut s, .Compose, mut cmds)
+        },
+        .Reply | .ReplyAndDone => {
+            s.quick_reply_body = body
+            if !tid.is_empty() {
+                s.open_thread_id = tid.clone()
+                s.focused_key = "thread:$tid"
+                send_dispatch(s, sift.Action { kind: "open_thread", thread_id: tid }, 1, mut cmds)
+            }
+            let fid = s.effects.once(.FocusReply)
+            cmds.timeout(fid, 40u32)
+        },
+        .None => {},
+    }
+    show_toast(mut s, "Sending cancelled", false, mut cmds)
+}
+
+priv fn open_modal(mut s: State, kind: ModalKind, mut cmds: web.Cmds<Msg>) {
+    if s.active_modal != .None && s.active_modal != kind {
+        cmds.port(s.active_modal.dialog_id(), "close")
+    }
+    s.active_modal = kind
+    if kind != .None {
+        cmds.port(kind.dialog_id(), "open")
+    }
+    if kind == .Cmd {
+        s.cmd_query = ""
+        s.cmd_index = 0u32
+        send_commands_query(s, mut cmds)
+        cmds.focus_sel("#cmd-input")
+    } else if kind == .Compose {
+        cmds.focus_sel(if s.compose_to.is_empty() { "#compose-to" } else { "#compose-body" })
+    }
+}
+
+priv fn close_active_modal(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.active_modal == .None { return }
+    let prev = s.active_modal
+    s.active_modal = .None
+    cmds.port(prev.dialog_id(), "close")
+}
+
+priv fn open_snooze_single(mut s: State, id: str, mut cmds: web.Cmds<Msg>) {
+    if id.is_empty() { return }
+    let subj = match thread_by_id(s, id) {
+        .Some(t) => t.subject.clone(),
+        .None => "Thread",
+    }
+    s.snooze_target_id = id.clone()
+    s.snooze_batch_ids = []
+    s.snooze_target_label = subj
+    open_modal(mut s, .Snooze, mut cmds)
+}
+
+priv fn open_snooze_batch(mut s: State, ids: [str], label: str, mut cmds: web.Cmds<Msg>) {
+    if ids.len() == 0 { return }
+    let owned: Vec<str> = []
+    for id in ids { owned.push(id.clone()) }
+    let noun = if owned.len() == 1 { "thread" } else { "threads" }
+    s.snooze_target_id = ""
+    s.snooze_target_label = "$label (${owned.len()} $noun)"
+    s.snooze_batch_ids = move owned
+    open_modal(mut s, .Snooze, mut cmds)
+}
+
+priv fn apply_snooze(mut s: State, preset: SnoozePreset, mut cmds: web.Cmds<Msg>) {
+    let choice = sift.compute_snooze_preset(preset.as_str(), s.now_ms)
+    let single_id = s.snooze_target_id.clone()
+    let batch_ids = std.mem.replace(mut s.snooze_batch_ids, [])
+    let lbl = s.snooze_target_label.clone()
+    s.snooze_target_id = ""
+    close_active_modal(mut s, mut cmds)
+    if !batch_ids.is_empty() {
+        send_dispatch(s, sift.Action {
+            kind: "snooze_many"
+            thread_ids: move batch_ids
+            stack_label: lbl
+            snooze_label: choice.label
+            snooze_until_ms: choice.snooze_until_ms
+        }, 1, mut cmds)
+    } else if !single_id.is_empty() {
+        send_dispatch(s, sift.Action {
+            kind: "snooze_thread"
+            thread_id: single_id
+            snooze_label: choice.label
+            snooze_until_ms: choice.snooze_until_ms
+        }, 1, mut cmds)
+    }
+}
+
+priv fn open_thread_by_id(mut s: State, id: str, mut cmds: web.Cmds<Msg>) {
+    if id.is_empty() { return }
+    s.open_thread_id = id.clone()
+    s.focused_key = "thread:$id"
+    send_dispatch(s, sift.Action { kind: "open_thread", thread_id: id.clone() }, 1, mut cmds)
+}
+
+priv fn navigate_open_thread(mut s: State, dir: i32, mut cmds: web.Cmds<Msg>) -> bool {
+    let .Some(next_idx) = adjacent_thread_index(s, s.open_thread_id, dir) else { return false }
+    let next_id = s.thread_refs[next_idx.to_u64()].id.clone()
+    open_thread_by_id(mut s, next_id, mut cmds)
+    cmds.scroll_to_sel("#reader-body", false)
+    true
+}
+
+priv fn move_focus(mut s: State, delta: i32, mut cmds: web.Cmds<Msg>) {
+    if s.row_refs.is_empty() { return }
+    let idx: i64 = -1
+    for i in 0..s.row_refs.len() {
+        if s.row_refs[i].key == s.focused_key {
+            idx = i.to_i64()
+            break
+        }
+    }
+    let next_idx = if idx < 0 {
+        0i64
+    } else {
+        let max_i = s.row_refs.len().to_i64() - 1
+        let cand = idx + delta.to_i64()
+        if cand < 0 { 0i64 } else if cand > max_i { max_i } else { cand }
+    }
+    let key = s.row_refs[next_idx.to_u64()].key.clone()
+    s.focused_key = key.clone()
+    cmds.scroll_to_sel("[data-row-key=\"$key\"]", false)
+}
+
+priv fn apply_section(mut s: State, sec: Section, mut cmds: web.Cmds<Msg>) {
+    s.section = sec
+    s.open_thread_id = ""
+    s.open_thread = .None
+    s.focused_key = ""
+    if s.mobile_search_open {
+        s.mobile_search_open = false
+        s.search = ""
+    }
+    send_query(s, mut cmds)
+    if sec == .Done && s.gmail_connected && !s.archived_loaded && !s.archived_loading && s.gmail_live_session {
+        push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "load_archived", interactive: false }))
+    }
+}
+
+priv fn apply_font(mut s: State, choice: FontChoice, announce: bool, persist: bool, mut cmds: web.Cmds<Msg>) {
+    s.font = choice
+    s.font_explicit = true
+    if choice == .Sans {
+        cmds.remove_doc_attr("data-font")
+    } else {
+        cmds.set_doc_attr("data-font", choice.as_str())
+    }
+    cmds.storage_set("sift_font", if choice == .Sans { "" } else { choice.as_str() })
+    if persist { save_prefs(s, mut cmds) }
+    if announce { show_toast(mut s, "Font set to ${choice.label()}", false, mut cmds) }
+}
+
+priv fn apply_accent(mut s: State, choice: AccentChoice, announce: bool, persist: bool, mut cmds: web.Cmds<Msg>) {
+    s.accent = choice
+    if choice == .Pine {
+        cmds.remove_doc_attr("data-accent")
+    } else {
+        cmds.set_doc_attr("data-accent", choice.as_str())
+    }
+    cmds.storage_set("sift_accent", if choice == .Pine { "" } else { choice.as_str() })
+    if persist { save_prefs(s, mut cmds) }
+    if announce { show_toast(mut s, "Accent color set to ${choice.label()}", false, mut cmds) }
+}
+
+priv fn toggle_stack_by_id(mut s: State, sid: str, mut cmds: web.Cmds<Msg>) {
+    if sid.is_empty() { return }
+    s.focused_key = "stack:$sid"
+    let found = false
+    let next: Vec<str> = []
+    for existing in move std.mem.take(mut s.expanded_stacks) {
+        if existing == sid { found = true } else { next.push(move existing) }
+    }
+    if !found { next.push(sid.clone()) }
+    s.expanded_stacks = move next
+    save_prefs(s, mut cmds)
+    send_query(s, mut cmds)
+}
+
+priv fn apply_snapshot(mut s: State, move snap: UiSnapshotDto) {
+    s.section = Section.from_str(snap.section)
+    s.counts = snap.counts
+    s.cleared_today = snap.cleared_today
+    s.total_inbox_read_secs = snap.total_inbox_read_secs
+    s.pinned_threads = move snap.pinned_threads
+    s.today_entries = move snap.today_entries
+    s.yesterday_entries = move snap.yesterday_entries
+    s.this_week_entries = move snap.this_week_entries
+    s.earlier_entries = move snap.earlier_entries
+    s.flat_threads = move snap.flat_threads
+    s.stack_rules = move snap.stack_rules
+    s.is_inbox_zero = snap.is_inbox_zero
+    s.undo_label = move snap.undo_label
+    s.can_undo = snap.can_undo
+    s.open_thread = move snap.open_thread
+    s.gmail_connected = snap.gmail_connected
+    s.account_email = move snap.account_email
+    s.pending_reconcile_count = snap.pending_reconcile_count
+    s.stats = move snap.stats
+    s.ready = true
+    rebuild_index_tables(mut s)
+    if !s.row_refs.is_empty() {
+        let keep = for r in s.row_refs {
+            if r.key == s.focused_key { break true }
+        } else {
+            false
+        }
+        if !keep {
+            s.focused_key = s.row_refs[0].key.clone()
+        }
+    }
+}
+
+priv fn exec_command_idx(mut s: State, idx: u32, mut cmds: web.Cmds<Msg>) {
+    let i = idx.to_u64()
+    if i >= s.cmd_items.len() { return }
+    let item = s.cmd_items[i].clone()
+    close_active_modal(mut s, mut cmds)
+    let ak = item.action_kind
+    let tid = item.target_id
+    if ak == "toggle_done" || ak == "toggle_pin" || ak == "toggle_waiting" || ak == "toggle_unread" {
+        send_dispatch(s, sift.Action { kind: ak, thread_id: tid }, 1, mut cmds)
+    } else if ak == "open_snooze" {
+        open_snooze_single(mut s, tid, mut cmds)
+    } else if ak == "focus_reply" {
+        open_thread_by_id(mut s, tid, mut cmds)
+        let fid = s.effects.once(.FocusReply)
+        cmds.timeout(fid, 40u32)
+    } else if ak == "open_rules" {
+        s.custom_rule_open = false
+        open_modal(mut s, .Rules, mut cmds)
+    } else if ak == "open_compose" {
+        open_modal(mut s, .Compose, mut cmds)
+    } else if ak == "undo" {
+        send_dispatch(s, sift.Action { kind: "undo" }, 1, mut cmds)
+    } else if ak == "goto_section" {
+        apply_section(mut s, Section.from_str(tid), mut cmds)
+    } else if ak == "open_thread" {
+        open_thread_by_id(mut s, tid, mut cmds)
+    } else if ak == "open_gmail" {
+        s.gmail_error = ""
+        open_modal(mut s, .Settings, mut cmds)
+    } else if ak == "toggle_theme" {
+        push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "theme_toggle" }))
+    } else if ak == "open_shortcuts" {
+        open_modal(mut s, .Shortcuts, mut cmds)
+    } else if ak == "reset_demo" {
+        send_dispatch(s, sift.Action { kind: "reset_demo" }, 1, mut cmds)
+    }
+}
+
+priv fn submit_quick_reply(mut s: State, and_done: bool, mut cmds: web.Cmds<Msg>) {
+    let body = s.quick_reply_body.trim()
+    if body.is_empty() || s.open_thread_id.is_empty() { return }
+    let tid = s.open_thread_id.clone()
+    let recipient = match s.open_thread {
+        .Some(t) => t.sender_name.clone(),
+        .None => "recipient",
+    }
+    s.quick_reply_body = ""
+    let label = if and_done {
+        "Sending to $recipient & marking done…"
+    } else {
+        "Sending reply to $recipient…"
+    }
+    schedule_pending_send(
+        mut s,
+        PendingSendSpec {
+            kind: if and_done { .ReplyAndDone } else { .Reply },
+            label,
+            tid,
+            to_email: "",
+            subj: "",
+            body,
+        },
+        mut cmds,
+    )
+}
+
+priv fn update_rule_field(mut s: State, idx: u32, field: str, val: str, mut cmds: web.Cmds<Msg>) {
+    let i = idx.to_u64()
+    if i >= s.stack_rules.len() { return }
+    let rule = s.stack_rules[i].clone()
+    if field == "toggle" {
+        send_dispatch(s, sift.Action { kind: "toggle_stack_rule", rule_id: rule.id }, 1, mut cmds)
+        return
+    }
+    if field == "name" { rule.name = val.clone() }
+    else if field == "window_days" { rule.window_days = std.num.parse_u64(val.trim()) ?? 0 }
+    else if field == "min_count" {
+        let n = std.num.parse_u64(val.trim()) ?? 1
+        rule.min_count = if n == 0 { 1 } else { n }
+    }
+    else if field == "match_sender" { rule.match_sender = val.clone() }
+    else if field == "match_subject" { rule.match_subject = val.clone() }
+    send_dispatch(s, sift.Action { kind: "save_stack_rule", rule: .Some(move rule) }, 1, mut cmds)
+}
+
+priv fn to_lower_key(k: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(k.len())
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? k.clone()
+}
+
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.subscribe(1u32, "keydown")
+    cmds.subscribe(2u32, "visibility")
+    cmds.subscribe(3u32, "resize")
+    let cid = s.effects.once(.Clock)
+    cmds.clock(cid)
+    push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "init" }))
+}
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Noop => false,
+        .SetSection(sec) => {
+            cmds.prevent_default()
+            if s.active_modal == .Settings { close_active_modal(mut s, mut cmds) }
+            apply_section(mut s, sec, mut cmds)
+            true
+        },
+        .TogglePinFilter => {
+            s.pinned_only = !s.pinned_only
+            save_prefs(s, mut cmds)
+            send_query(s, mut cmds)
+            true
+        },
+        .SearchInput => {
+            s.search = ev.value.clone()
+            send_query(s, mut cmds)
+            true
+        },
+        .OpenMobileSearch => {
+            s.mobile_search_open = true
+            cmds.focus_sel("#mobile-search-input")
+            true
+        },
+        .CloseMobileSearch => {
+            s.mobile_search_open = false
+            if !s.search.is_empty() {
+                s.search = ""
+                send_query(s, mut cmds)
+            }
+            true
+        },
+        .OpenThread(idx) => {
+            let i = idx.to_u64()
+            if i < s.thread_refs.len() {
+                open_thread_by_id(mut s, s.thread_refs[i].id.clone(), mut cmds)
+            }
+            true
+        },
+        .RowPin(idx) => {
+            cmds.stop_propagation()
+            let i = idx.to_u64()
+            if i < s.thread_refs.len() {
+                send_dispatch(s, sift.Action { kind: "toggle_pin", thread_id: s.thread_refs[i].id.clone() }, 1, mut cmds)
+            }
+            false
+        },
+        .RowSnooze(idx) => {
+            cmds.stop_propagation()
+            let i = idx.to_u64()
+            if i < s.thread_refs.len() {
+                open_snooze_single(mut s, s.thread_refs[i].id.clone(), mut cmds)
+            }
+            true
+        },
+        .RowDone(idx) => {
+            cmds.stop_propagation()
+            let i = idx.to_u64()
+            if i < s.thread_refs.len() {
+                send_dispatch(s, sift.Action { kind: "toggle_done", thread_id: s.thread_refs[i].id.clone() }, 1, mut cmds)
+            }
+            false
+        },
+        .ToggleStack(idx) => {
+            let i = idx.to_u64()
+            if i < s.stack_ids.len() {
+                toggle_stack_by_id(mut s, s.stack_ids[i].clone(), mut cmds)
+            }
+            true
+        },
+        .CloseReader => {
+            s.open_thread_id = ""
+            s.open_thread = .None
+            true
+        },
+        .ReaderPrev => { navigate_open_thread(mut s, -1, mut cmds) },
+        .ReaderNext => { navigate_open_thread(mut s, 1, mut cmds) },
+        .ReaderPin => {
+            if !s.open_thread_id.is_empty() {
+                send_dispatch(s, sift.Action { kind: "toggle_pin", thread_id: s.open_thread_id.clone() }, 1, mut cmds)
+            }
+            false
+        },
+        .ReaderSnooze => {
+            open_snooze_single(mut s, s.open_thread_id.clone(), mut cmds)
+            true
+        },
+        .ReaderWait => {
+            if !s.open_thread_id.is_empty() {
+                send_dispatch(s, sift.Action { kind: "toggle_waiting", thread_id: s.open_thread_id.clone() }, 1, mut cmds)
+            }
+            false
+        },
+        .ReaderDone => {
+            if !s.open_thread_id.is_empty() {
+                send_dispatch(s, sift.Action { kind: "toggle_done", thread_id: s.open_thread_id.clone() }, 1, mut cmds)
+            }
+            false
+        },
+        .QuickReplyInput => { s.quick_reply_body = ev.value.clone(); false },
+        .QuickReplySubmit => { submit_quick_reply(mut s, false, mut cmds); true },
+        .QuickReplyAndDone => { submit_quick_reply(mut s, true, mut cmds); true },
+        .QuickReplyKeyDown => {
+            let ke = web.KeyEvent.parse(ev.value)
+            let cmd_mod = (ke.mods & (web.MOD_META | web.MOD_CTRL)) != 0u32
+            if cmd_mod && ke.key == "Enter" {
+                cmds.prevent_default()
+                let shift = (ke.mods & web.MOD_SHIFT) != 0u32
+                submit_quick_reply(mut s, shift, mut cmds)
+                return true
+            }
+            false
+        },
+        .LoadMoreArchive => {
+            s.archived_loading = true
+            push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "load_archived", interactive: true }))
+            true
+        },
+        .SearchGmailArchive => {
+            s.archived_loading = true
+            push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "load_archived", value: s.search.trim(), interactive: true }))
+            true
+        },
+        .ZenReset => {
+            send_dispatch(s, sift.Action { kind: "reset_demo" }, 1, mut cmds)
+            false
+        },
+        .ToastUndo => {
+            if s.pending_send_kind != .None {
+                cancel_pending_send(mut s, mut cmds)
+            } else {
+                send_dispatch(s, sift.Action { kind: "undo" }, 1, mut cmds)
+            }
+            true
+        },
+        .ToastSendNow => { commit_pending_send(mut s, mut cmds); true },
+        .SyncPillClick => {
+            s.sync_pill_busy = true
+            push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "gmail_sync_pill" }))
+            true
+        },
+        .OpenCmd => { open_modal(mut s, .Cmd, mut cmds); true },
+        .CmdInput => {
+            s.cmd_query = ev.value.clone()
+            s.cmd_index = 0u32
+            send_commands_query(s, mut cmds)
+            true
+        },
+        .CmdKeyDown => {
+            let ke = web.KeyEvent.parse(ev.value)
+            if ke.key == "ArrowDown" {
+                cmds.prevent_default()
+                if !s.cmd_items.is_empty() {
+                    s.cmd_index = ((s.cmd_index.to_u64() + 1) % s.cmd_items.len()).to_u32()
+                    return true
+                }
+            } else if ke.key == "ArrowUp" {
+                cmds.prevent_default()
+                if !s.cmd_items.is_empty() {
+                    s.cmd_index = ((s.cmd_index.to_u64() + s.cmd_items.len() - 1) % s.cmd_items.len()).to_u32()
+                    return true
+                }
+            } else if ke.key == "Enter" {
+                cmds.prevent_default()
+                exec_command_idx(mut s, s.cmd_index, mut cmds)
+                return true
+            }
+            false
+        },
+        .CmdPick(idx) => { exec_command_idx(mut s, idx, mut cmds); true },
+        .SnoozePick(preset) => { apply_snooze(mut s, preset, mut cmds); true },
+        .OpenCompose => { open_modal(mut s, .Compose, mut cmds); true },
+        .ComposeToInput => { s.compose_to = ev.value.clone(); false },
+        .ComposeSubjectInput => { s.compose_subject = ev.value.clone(); false },
+        .ComposeBodyInput => { s.compose_body = ev.value.clone(); true },
+        .ComposeBodyKeyDown => {
+            let ke = web.KeyEvent.parse(ev.value)
+            if (ke.mods & (web.MOD_META | web.MOD_CTRL)) != 0u32 && ke.key == "Enter" {
+                cmds.prevent_default()
+                let to_a = s.compose_to.trim()
+                let body = s.compose_body.trim()
+                if !to_a.is_empty() && !body.is_empty() {
+                    let subj = s.compose_subject.trim()
+                    s.compose_to = ""
+                    s.compose_subject = ""
+                    s.compose_body = ""
+                    close_active_modal(mut s, mut cmds)
+                    schedule_pending_send(
+                        mut s,
+                        PendingSendSpec {
+                            kind: .Compose,
+                            label: "Sending message to $to_a…",
+                            tid: "",
+                            to_email: to_a,
+                            subj,
+                            body,
+                        },
+                        mut cmds,
+                    )
+                    return true
+                }
+            }
+            false
+        },
+        .ComposeDiscard => {
+            s.compose_to = ""
+            s.compose_subject = ""
+            s.compose_body = ""
+            close_active_modal(mut s, mut cmds)
+            true
+        },
+        .ComposeSubmit => {
+            let to_a = s.compose_to.trim()
+            let subj = s.compose_subject.trim()
+            let body = s.compose_body.trim()
+            if !to_a.is_empty() && !body.is_empty() {
+                s.compose_to = ""
+                s.compose_subject = ""
+                s.compose_body = ""
+                close_active_modal(mut s, mut cmds)
+                schedule_pending_send(
+                    mut s,
+                    PendingSendSpec {
+                        kind: .Compose,
+                        label: "Sending message to $to_a…",
+                        tid: "",
+                        to_email: to_a,
+                        subj,
+                        body,
+                    },
+                    mut cmds,
+                )
+            }
+            true
+        },
+        .OpenOnboarding => {
+            s.onboarding_step = 1u8
+            s.onboarding_error = ""
+            open_modal(mut s, .Onboarding, mut cmds)
+            true
+        },
+        .OnboardingNext => { s.onboarding_step = 2u8; s.onboarding_error = ""; true },
+        .OnboardingBack => { s.onboarding_step = 1u8; true },
+        .OnboardingDismiss => {
+            cmds.storage_set("sift_onboarded_v1", "1")
+            close_active_modal(mut s, mut cmds)
+            true
+        },
+        .OnboardingClientIdInput => { s.client_id = ev.value.clone(); false },
+        .OnboardingCopyOrigin => {
+            cmds.clipboard_write(s.origin_url)
+            show_toast(mut s, "Copied ${s.origin_url}", false, mut cmds)
+            true
+        },
+        .OnboardingSubmit => {
+            s.onboarding_error = ""
+            s.onboarding_busy = true
+            push_host(mut cmds, std.json.encode(HostCmdSimple {
+                cmd: "gmail_authorize"
+                value: s.client_id.trim()
+                source: "onboarding"
+            }))
+            true
+        },
+        .OpenSettings => {
+            s.gmail_error = ""
+            open_modal(mut s, .Settings, mut cmds)
+            true
+        },
+        .FontPick(choice) => { apply_font(mut s, choice, true, true, mut cmds); true },
+        .AccentPick(choice) => { apply_accent(mut s, choice, true, true, mut cmds); true },
+        .ToggleTheme => {
+            push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "theme_toggle" }))
+            false
+        },
+        .ToggleAutoAdvance => {
+            s.auto_advance = ev.value == "1"
+            save_prefs(s, mut cmds)
+            true
+        },
+        .SettingsClientIdInput => { s.client_id = ev.value.clone(); false },
+        .SettingsGmailSubmit => {
+            s.gmail_error = ""
+            s.gmail_busy = true
+            push_host(mut cmds, std.json.encode(HostCmdSimple {
+                cmd: "gmail_authorize"
+                value: s.client_id.trim()
+                source: "settings"
+            }))
+            true
+        },
+        .ResetDemo => {
+            s.archived_loaded = false
+            s.archived_next_page_token = ""
+            close_active_modal(mut s, mut cmds)
+            send_dispatch(s, sift.Action { kind: "reset_demo" }, 1, mut cmds)
+            true
+        },
+        .OpenRules => {
+            s.custom_rule_open = false
+            open_modal(mut s, .Rules, mut cmds)
+            true
+        },
+        .RuleToggle(idx) => { update_rule_field(mut s, idx, "toggle", "", mut cmds); false },
+        .RuleDelete(idx) => {
+            let i = idx.to_u64()
+            if i < s.stack_rules.len() {
+                send_dispatch(s, sift.Action { kind: "delete_stack_rule", rule_id: s.stack_rules[i].id.clone() }, 1, mut cmds)
+            }
+            false
+        },
+        .RuleNameChange(idx) => { update_rule_field(mut s, idx, "name", ev.value, mut cmds); false },
+        .RuleWindowChange(idx) => { update_rule_field(mut s, idx, "window_days", ev.value, mut cmds); false },
+        .RuleMinChange(idx) => { update_rule_field(mut s, idx, "min_count", ev.value, mut cmds); false },
+        .RuleSenderChange(idx) => { update_rule_field(mut s, idx, "match_sender", ev.value, mut cmds); false },
+        .RuleSubjectChange(idx) => { update_rule_field(mut s, idx, "match_subject", ev.value, mut cmds); false },
+        .OpenCustomRuleForm => { s.custom_rule_open = true; cmds.focus_sel("#custom-rule-name"); true },
+        .CancelCustomRuleForm => {
+            s.custom_rule_open = false
+            s.custom_rule_name = ""
+            s.custom_rule_sender = ""
+            s.custom_rule_subject = ""
+            s.custom_rule_min = "1"
+            s.custom_rule_unsub = false
+            true
+        },
+        .CustomRuleNameInput => { s.custom_rule_name = ev.value.clone(); false },
+        .CustomRuleSenderInput => { s.custom_rule_sender = ev.value.clone(); false },
+        .CustomRuleSubjectInput => { s.custom_rule_subject = ev.value.clone(); false },
+        .CustomRuleMinInput => { s.custom_rule_min = ev.value.clone(); false },
+        .CustomRuleUnsubToggle => { s.custom_rule_unsub = ev.value == "1"; false },
+        .CustomRuleSubmit => {
+            let name = s.custom_rule_name.trim()
+            if !name.is_empty() {
+                let min_n = std.num.parse_u64(s.custom_rule_min.trim()) ?? 1
+                let rule = sift.StackRule {
+                    id: ""
+                    kind: "custom"
+                    name: name
+                    description: "Custom stack rule"
+                    enabled: true
+                    window_days: 0
+                    min_count: if min_n == 0 { 1 } else { min_n }
+                    match_sender: s.custom_rule_sender.trim()
+                    match_subject: s.custom_rule_subject.trim()
+                    require_unsubscribe: s.custom_rule_unsub
+                    builtin: false
+                }
+                s.custom_rule_open = false
+                s.custom_rule_name = ""
+                s.custom_rule_sender = ""
+                s.custom_rule_subject = ""
+                s.custom_rule_min = "1"
+                s.custom_rule_unsub = false
+                send_dispatch(s, sift.Action { kind: "save_stack_rule", rule: .Some(move rule) }, 1, mut cmds)
+            }
+            true
+        },
+        .ResetRules => {
+            send_dispatch(s, sift.Action { kind: "reset_stack_rules" }, 1, mut cmds)
+            false
+        },
+        .OpenShortcuts => { open_modal(mut s, .Shortcuts, mut cmds); true },
+        .TriggerInstallPwa => {
+            if s.active_modal == .Settings { close_active_modal(mut s, mut cmds) }
+            push_host(mut cmds, std.json.encode(HostCmdSimple { cmd: "install_pwa" }))
+            true
+        },
+        .DismissInstallBanner => {
+            s.pwa_dismissed = true
+            cmds.storage_set("sift_install_dismissed_v1", "1")
+            close_active_modal(mut s, mut cmds)
+            true
+        },
+        .CloseModal => {
+            if s.active_modal == .Onboarding {
+                cmds.storage_set("sift_onboarded_v1", "1")
+            }
+            close_active_modal(mut s, mut cmds)
+            true
+        },
+    }
+}
+
+priv fn handle_window_key(mut s: State, ke: web.KeyEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    let cmd_mod = (ke.mods & (web.MOD_META | web.MOD_CTRL)) != 0u32
+    let alt_mod = (ke.mods & web.MOD_ALT) != 0u32
+    let shift_mod = (ke.mods & web.MOD_SHIFT) != 0u32
+    let low = to_lower_key(ke.key)
+
+    if cmd_mod && low == "k" {
+        cmds.prevent_default()
+        if s.active_modal == .Cmd { close_active_modal(mut s, mut cmds) } else { open_modal(mut s, .Cmd, mut cmds) }
+        return true
+    }
+
+    if s.active_modal == .Snooze {
+        if ke.key == "1" { cmds.prevent_default(); apply_snooze(mut s, .Later, mut cmds); return true }
+        if ke.key == "2" { cmds.prevent_default(); apply_snooze(mut s, .Tomorrow, mut cmds); return true }
+        if ke.key == "3" { cmds.prevent_default(); apply_snooze(mut s, .Weekend, mut cmds); return true }
+        if ke.key == "4" { cmds.prevent_default(); apply_snooze(mut s, .NextWeek, mut cmds); return true }
+        return false
+    }
+    if s.active_modal != .None { return false }
+
+    if ke.key == "Escape" {
+        if ke.in_editable { return false }
+        if !s.open_thread_id.is_empty() {
+            s.open_thread_id = ""
+            s.open_thread = .None
+            return true
+        }
+        if !s.search.is_empty() {
+            s.search = ""
+            send_query(s, mut cmds)
+            return true
+        }
+        return false
+    }
+
+    if ke.in_editable || cmd_mod || alt_mod { return false }
+
+    if shift_mod && low == "i" {
+        let tid = selected_thread_id(s)
+        if !tid.is_empty() { cmds.prevent_default(); send_dispatch(s, sift.Action { kind: "mark_read", thread_id: tid }, 1, mut cmds) }
+        return false
+    }
+    if shift_mod && low == "u" {
+        let tid = selected_thread_id(s)
+        if !tid.is_empty() { cmds.prevent_default(); send_dispatch(s, sift.Action { kind: "mark_unread", thread_id: tid }, 1, mut cmds) }
+        return false
+    }
+
+    if s.go_chord_active {
+        s.go_chord_active = false
+        if s.go_chord_timer_id != 0u32 {
+            let _ = s.effects.cancel(s.go_chord_timer_id)
+            s.go_chord_timer_id = 0u32
+        }
+        if low == "i" { cmds.prevent_default(); apply_section(mut s, .Inbox, mut cmds); return true }
+        if low == "p" { cmds.prevent_default(); apply_section(mut s, .Pinned, mut cmds); return true }
+        if low == "b" || low == "h" { cmds.prevent_default(); apply_section(mut s, .Snoozed, mut cmds); return true }
+        if low == "d" { cmds.prevent_default(); apply_section(mut s, .Done, mut cmds); return true }
+        if low == "s" { cmds.prevent_default(); apply_section(mut s, .Sent, mut cmds); return true }
+    }
+
+    if low == "g" {
+        s.go_chord_active = true
+        let gid = s.effects.once(.GoChordExpire)
+        s.go_chord_timer_id = gid
+        cmds.timeout(gid, 900u32)
+        return false
+    }
+
+    if low == "j" || ke.key == "ArrowDown" {
+        cmds.prevent_default()
+        if !s.open_thread_id.is_empty() { return navigate_open_thread(mut s, 1, mut cmds) }
+        move_focus(mut s, 1, mut cmds)
+        return true
+    } else if low == "k" || ke.key == "ArrowUp" {
+        cmds.prevent_default()
+        if !s.open_thread_id.is_empty() { return navigate_open_thread(mut s, -1, mut cmds) }
+        move_focus(mut s, -1, mut cmds)
+        return true
+    } else if ke.key == "ArrowRight" && !s.open_thread_id.is_empty() {
+        cmds.prevent_default()
+        return navigate_open_thread(mut s, 1, mut cmds)
+    } else if ke.key == "ArrowLeft" && !s.open_thread_id.is_empty() {
+        cmds.prevent_default()
+        return navigate_open_thread(mut s, -1, mut cmds)
+    } else if ke.key == "Enter" || low == "o" {
+        if s.focused_key.starts_with("thread:") && s.focused_key.len() > 7 {
+            cmds.prevent_default()
+            open_thread_by_id(mut s, s.focused_key[7..s.focused_key.len()].clone(), mut cmds)
+            return true
+        } else if s.focused_key.starts_with("stack:") && s.focused_key.len() > 6 {
+            cmds.prevent_default()
+            toggle_stack_by_id(mut s, s.focused_key[6..s.focused_key.len()].clone(), mut cmds)
+            return true
+        }
+    } else if low == "u" {
+        if !s.open_thread_id.is_empty() {
+            cmds.prevent_default()
+            s.open_thread_id = ""
+            s.open_thread = .None
+            return true
+        }
+    } else if low == "e" || ke.key == "]" || ke.key == "[" {
+        let tid = selected_thread_id(s)
+        if !tid.is_empty() {
+            cmds.prevent_default()
+            send_dispatch(s, sift.Action { kind: "toggle_done", thread_id: tid }, if ke.key == "[" { -1 } else { 1 }, mut cmds)
+        }
+    } else if low == "s" || low == "p" {
+        let tid = selected_thread_id(s)
+        if !tid.is_empty() { cmds.prevent_default(); send_dispatch(s, sift.Action { kind: "toggle_pin", thread_id: tid }, 1, mut cmds) }
+    } else if low == "b" || low == "h" {
+        let tid = selected_thread_id(s)
+        if !tid.is_empty() { cmds.prevent_default(); open_snooze_single(mut s, tid, mut cmds); return true }
+    } else if low == "w" {
+        let tid = selected_thread_id(s)
+        if !tid.is_empty() { cmds.prevent_default(); send_dispatch(s, sift.Action { kind: "toggle_waiting", thread_id: tid }, 1, mut cmds) }
+    } else if low == "r" {
+        let tid = selected_thread_id(s)
+        if !tid.is_empty() {
+            cmds.prevent_default()
+            open_thread_by_id(mut s, tid, mut cmds)
+            let fid = s.effects.once(.FocusReply)
+            cmds.timeout(fid, 40u32)
+            return true
+        }
+    } else if low == "c" {
+        cmds.prevent_default()
+        open_modal(mut s, .Compose, mut cmds)
+        return true
+    } else if low == "z" {
+        cmds.prevent_default()
+        if s.pending_send_kind != .None {
+            cancel_pending_send(mut s, mut cmds)
+        } else {
+            send_dispatch(s, sift.Action { kind: "undo" }, 1, mut cmds)
+        }
+        return true
+    } else if ke.key == "/" {
+        cmds.prevent_default()
+        if s.is_mobile {
+            s.mobile_search_open = true
+            cmds.focus_sel("#mobile-search-input")
+        } else {
+            cmds.focus_sel("#search-input")
+        }
+        return true
+    } else if ke.key == "?" {
+        cmds.prevent_default()
+        open_modal(mut s, .Shortcuts, mut cmds)
+        return true
+    }
+    false
+}
+
+priv fn handle_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    let ev = pe.event
+    let data = pe.data
+
+    if ev == "init_done" {
+        let .Ok(msg) = (try std.json.decode<InitDoneMsg>(data)) else { return false }
+        s.gmail_connected = msg.gmail_connected
+        s.account_email = msg.account_email
+        s.gmail_live_session = msg.live_session
+        s.pending_reconcile_count = msg.pending_count
+        s.stats = msg.stats
+        s.client_id = msg.client_id
+        if !msg.origin_url.is_empty() { s.origin_url = msg.origin_url }
+        s.is_mobile = msg.is_mobile
+        s.pwa_installed = msg.pwa_installed
+        s.pwa_dismissed = msg.pwa_dismissed
+        s.install_platform = msg.install_platform
+        if msg.prefs is .Some(p) {
+            s.color_scheme = p.colorScheme
+            s.font = FontChoice.from_str(p.font)
+            s.font_explicit = p.fontExplicit
+            s.accent = AccentChoice.from_str(p.accent)
+            s.auto_advance = p.autoAdvance
+            s.pinned_only = p.pinnedOnly
+            s.expanded_stacks = p.expandedStacks
+            let saved_font = s.font
+            let saved_accent = s.accent
+            apply_font(mut s, saved_font, false, false, mut cmds)
+            apply_accent(mut s, saved_accent, false, false, mut cmds)
+        }
+        send_query(s, mut cmds)
+        if !msg.onboarded && !s.gmail_connected {
+            s.onboarding_step = 1u8
+            open_modal(mut s, .Onboarding, mut cmds)
+        }
+        return true
+    }
+
+    if ev == "snapshot" {
+        let .Ok(msg) = (try std.json.decode<SnapshotReplyMsg>(data)) else { return false }
+        s.last_exec_ms = msg.exec_ms
+        if !msg.open_thread_id.is_empty() || msg.snapshot.open_thread is .None {
+            s.open_thread_id = msg.open_thread_id
+        }
+        if !msg.focused_key.is_empty() { s.focused_key = msg.focused_key }
+        apply_snapshot(mut s, move msg.snapshot)
+        if !msg.silent && !msg.toast.is_empty() {
+            show_toast(mut s, msg.toast, msg.can_undo, mut cmds)
+        }
+        return true
+    }
+
+    if ev == "commands" {
+        let .Ok(items) = (try std.json.decode<Vec<sift.CommandItem>>(data)) else { return false }
+        s.cmd_items = move items
+        s.cmd_index = 0u32
+        return true
+    }
+
+    if ev == "reconcile_status" {
+        let .Ok(msg) = (try std.json.decode<ReconcileStatusMsg>(data)) else { return false }
+        s.pending_reconcile_count = msg.pending_count
+        s.gmail_live_session = msg.live_session
+        if msg.phase != "reconciling" { s.sync_pill_busy = false }
+        if msg.archived_loaded {
+            s.archived_loaded = true
+            s.archived_next_page_token = msg.archived_next_page_token
+        }
+        return true
+    }
+
+    if ev == "pull_applied" {
+        let .Ok(msg) = (try std.json.decode<PullAppliedMsg>(data)) else { return false }
+        if msg.archived_loaded {
+            s.archived_loaded = true
+            s.archived_next_page_token = msg.archived_next_page_token
+        }
+        if msg.is_progress_chunk && msg.total >= 100 {
+            show_toast(mut s, "Syncing inbox… (${msg.loaded}/${msg.total})", false, mut cmds)
+        } else if msg.silent && msg.new_inbox_count > 0 {
+            let noun = if msg.new_inbox_count == 1 { "message" } else { "messages" }
+            show_toast(mut s, "${msg.new_inbox_count} new $noun", false, mut cmds)
+        }
+        if msg.changed {
+            if msg.silent && s.is_scrolling {
+                s.deferred_refresh = true
+            } else {
+                send_query(s, mut cmds)
+            }
+        }
+        return true
+    }
+
+    if ev == "gmail_result" {
+        let .Ok(msg) = (try std.json.decode<GmailResultMsg>(data)) else { return false }
+        s.sync_pill_busy = false
+        if msg.source == "onboarding" { s.onboarding_busy = false }
+        else { s.gmail_busy = false }
+        if msg.ok {
+            if !msg.email.is_empty() { s.account_email = msg.email }
+            s.gmail_live_session = true
+            s.gmail_error = ""
+            s.onboarding_error = ""
+            if msg.source == "onboarding" {
+                cmds.storage_set("sift_onboarded_v1", "1")
+                close_active_modal(mut s, mut cmds)
+            } else if msg.source == "settings" {
+                close_active_modal(mut s, mut cmds)
+            }
+        } else if !msg.error_msg.is_empty() {
+            if msg.source == "onboarding" { s.onboarding_error = msg.error_msg }
+            else { s.gmail_error = msg.error_msg }
+        }
+        return true
+    }
+
+    if ev == "archived_state" {
+        let .Ok(msg) = (try std.json.decode<ArchivedStateMsg>(data)) else { return false }
+        s.archived_loading = msg.loading
+        if msg.loaded {
+            s.archived_loaded = true
+            s.archived_next_page_token = msg.next_page_token
+        }
+        if !msg.toast.is_empty() { show_toast(mut s, msg.toast, false, mut cmds) }
+        return true
+    }
+
+    if ev == "swipe_archive" {
+        let .Ok(msg) = (try std.json.decode<SwipeMsg>(data)) else { return false }
+        if msg.ids.is_empty() { return false }
+        if msg.kind == "thread" {
+            send_dispatch(s, sift.Action { kind: "toggle_done", thread_id: msg.ids[0].clone() }, 1, mut cmds)
+        } else {
+            send_dispatch(s, sift.Action { kind: "clear_stack", thread_ids: msg.ids, stack_label: msg.label }, 1, mut cmds)
+        }
+        return true
+    }
+
+    if ev == "swipe_snooze" {
+        let .Ok(msg) = (try std.json.decode<SwipeMsg>(data)) else { return false }
+        if msg.ids.is_empty() { return false }
+        if msg.kind == "thread" {
+            open_snooze_single(mut s, msg.ids[0].clone(), mut cmds)
+        } else {
+            open_snooze_batch(mut s, msg.ids.view_of(), msg.label, mut cmds)
+        }
+        return true
+    }
+
+    if ev == "reader_nav" {
+        let dir = if data == "-1" { -1 } else { 1 }
+        return navigate_open_thread(mut s, dir, mut cmds)
+    }
+
+    if ev == "scroll_state" {
+        let scrolling = data == "1"
+        s.is_scrolling = scrolling
+        if !scrolling && s.deferred_refresh {
+            s.deferred_refresh = false
+            send_query(s, mut cmds)
+        }
+        return false
+    }
+
+    if ev == "modal_closed" {
+        if s.active_modal != .None && s.active_modal.dialog_id() == data {
+            if s.active_modal == .Onboarding { cmds.storage_set("sift_onboarded_v1", "1") }
+            s.active_modal = .None
+            return true
+        }
+        return false
+    }
+
+    if ev == "open_install_guide" {
+        open_modal(mut s, .Install, mut cmds)
+        return true
+    }
+
+    if ev == "pwa_state" {
+        let .Ok(msg) = (try std.json.decode<PwaStateMsg>(data)) else { return false }
+        s.pwa_installed = msg.installed
+        s.pwa_dismissed = msg.dismissed
+        return true
+    }
+
+    if ev == "theme_changed" {
+        s.color_scheme = data.clone()
+        save_prefs(s, mut cmds)
+        show_toast(mut s, if data == "light dark" { "Using system appearance" } else { "Switched to $data appearance" }, false, mut cmds)
+        return true
+    }
+
+    if ev == "toast" && !data.is_empty() {
+        show_toast(mut s, data, false, mut cmds)
+        return true
+    }
+
+    false
+}
+
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .Clock(_, ce) => {
+            s.now_ms = ce.epoch_ms.to_i64()
+            false
+        },
+        .Timeout(req_id) => {
+            let .Some(tag) = s.effects.take(req_id) else { return false }
+            match tag {
+                .ToastHide => {
+                    if s.toast_timer_id == req_id && s.pending_send_kind == .None {
+                        s.toast_timer_id = 0u32
+                        s.toast_visible = false
+                        return true
+                    }
+                    false
+                },
+                .PendingSendCommit => {
+                    if s.pending_send_timer_id == req_id {
+                        commit_pending_send(mut s, mut cmds)
+                        return true
+                    }
+                    false
+                },
+                .GoChordExpire => {
+                    if s.go_chord_timer_id == req_id {
+                        s.go_chord_timer_id = 0u32
+                        s.go_chord_active = false
+                    }
+                    false
+                },
+                .FocusReply => {
+                    cmds.focus_sel("#quick-reply-input")
+                    false
+                },
+                .Clock => false,
+            }
+        },
+        .WindowKey(_, ke) => handle_window_key(mut s, ke, mut cmds),
+        .WindowResize(re) => {
+            let mobile = re.width <= 900.0
+            if mobile != s.is_mobile {
+                s.is_mobile = mobile
+                return true
+            }
+            false
+        },
+        .Visibility(shown) => {
+            push_host(mut cmds, std.json.encode(HostCmdSimple {
+                cmd: "visibility"
+                value: if shown { "1" } else { "0" }
+            }))
+            false
+        },
+        .Port(pe) => handle_port(mut s, pe, mut cmds),
+        _ => false,
+    }
+}

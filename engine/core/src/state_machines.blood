@@ -5,7 +5,8 @@ namespace sift
 //   1. Email   (EmailState   / EmailEvent   / email_step)
 //   2. Thread  (ThreadState  / ThreadEvent  / thread_step)
 //   3. Stack   (StackState   / StackEvent   / stack_step)
-//   4. Section (SectionState / SectionEvent / section_step)
+//   4. Section    (SectionState   / SectionEvent   / section_step)
+//   5. Reconciler (ReconcileState / ReconcileEvent / reconcile_step)
 //
 // Pure, zero-Unsafe, Copy/Eq/Hash/Show state machines verified exhaustively
 // via Blood's `pkg/verify` model checker (safety, liveness, conformance, and
@@ -567,3 +568,240 @@ pub fn section_invariants_ok(s: SectionState) -> bool {
         (s.stack_count > 0u8 && s.stacked_threads >= s.stack_count)
     visible_ok && pinned_no_stacks && stack_counts_consistent
 }
+
+// ============================================================================
+// 5. RECONCILER STATE MACHINE (Bidirectional Gmail <-> SQLite Convergence)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SyncLabels {
+    pub in_inbox: bool = true
+    pub unread: bool = true
+    pub starred: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AuthSession {
+    Live,
+    Expired,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ReconcileState {
+    pub local_status: ThreadStatus = ThreadStatus.Inbox
+    pub local_unread: bool = true
+    pub local_pinned: bool = false
+    pub has_baseline: bool = true
+    pub baseline: SyncLabels = SyncLabels {}
+    pub remote: SyncLabels = SyncLabels {}
+    pub remote_newer_msg: bool = false
+    pub auth: AuthSession = AuthSession.Live
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReconcileEvent {
+    // Local Sift actions
+    LocalArchive,
+    LocalMoveToInbox,
+    LocalMarkRead,
+    LocalMarkUnread,
+    LocalTogglePin,
+    LocalSnooze,
+    LocalWakeSnooze,
+    // External Gmail actions
+    RemoteArchive,
+    RemoteMoveToInbox,
+    RemoteMarkRead,
+    RemoteMarkUnread,
+    RemoteToggleStar,
+    RemoteNewReply,
+    // OAuth session lifecycle
+    TokenExpire,
+    TokenRefresh,
+    // Reconciler loop transitions
+    BootstrapBaseline,
+    ReconcilePush,
+    ReconcilePull,
+}
+
+/// Desired Gmail labels implied by the local SQLite thread state.
+/// Stars on archived/snoozed threads are preserved from the baseline so Sift
+/// never unstars archived Gmail messages during push convergence.
+pub fn reconcile_desired_labels(s: ReconcileState) -> SyncLabels {
+    SyncLabels {
+        in_inbox: s.local_status == ThreadStatus.Inbox
+        unread: s.local_unread
+        starred: if s.local_status == ThreadStatus.Inbox { s.local_pinned } else { s.baseline.starred }
+    }
+}
+
+pub fn reconcile_has_local_drift(s: ReconcileState) -> bool {
+    s.has_baseline && (reconcile_desired_labels(s) != s.baseline)
+}
+
+pub fn reconcile_has_remote_drift(s: ReconcileState) -> bool {
+    s.has_baseline && (s.remote != s.baseline || s.remote_newer_msg)
+}
+
+pub fn reconcile_is_converged(s: ReconcileState) -> bool {
+    s.has_baseline && !reconcile_has_local_drift(s) && !reconcile_has_remote_drift(s)
+}
+
+/// Safety invariants for `ReconcileState`.
+pub fn reconcile_invariants_ok(s: ReconcileState) -> bool {
+    let pin_only_in_inbox = !s.local_pinned || s.local_status == ThreadStatus.Inbox
+    let newer_msg_only_while_snoozed = !s.remote_newer_msg || s.local_status == ThreadStatus.Snoozed
+    pin_only_in_inbox && newer_msg_only_while_snoozed
+}
+
+/// Pure transition relation for the bidirectional Gmail <-> SQLite reconciler.
+/// Mirrors `web/gmail-reconciler.js` and `web/sqlite-cache.js` 1-to-1.
+pub fn reconcile_step(s: ReconcileState, ev: ReconcileEvent) -> Option<ReconcileState> {
+    match ev {
+        .LocalArchive => match s.local_status {
+            .Inbox => .Some(ReconcileState {
+                local_status: .Done
+                local_pinned: false
+                ..s
+            }),
+            _ => .None,
+        },
+        .LocalMoveToInbox => match s.local_status {
+            .Done => .Some(ReconcileState {
+                local_status: .Inbox
+                ..s
+            }),
+            _ => .None,
+        },
+        .LocalMarkRead => .Some(ReconcileState { local_unread: false, ..s }),
+        .LocalMarkUnread => .Some(ReconcileState { local_unread: true, ..s }),
+        .LocalTogglePin => {
+            let next_pin = !s.local_pinned
+            if next_pin {
+                .Some(ReconcileState {
+                    local_status: .Inbox
+                    local_pinned: true
+                    remote_newer_msg: false
+                    ..s
+                })
+            } else {
+                .Some(ReconcileState {
+                    local_pinned: false
+                    ..s
+                })
+            }
+        },
+        .LocalSnooze => match s.local_status {
+            .Inbox => .Some(ReconcileState {
+                local_status: .Snoozed
+                local_pinned: false
+                ..s
+            }),
+            _ => .None,
+        },
+        .LocalWakeSnooze => match s.local_status {
+            .Snoozed => .Some(ReconcileState {
+                local_status: .Inbox
+                remote_newer_msg: false
+                ..s
+            }),
+            _ => .None,
+        },
+        .RemoteArchive => .Some(ReconcileState {
+            remote: SyncLabels { in_inbox: false, ..s.remote }
+            remote_newer_msg: false
+            ..s
+        }),
+        .RemoteMoveToInbox => .Some(ReconcileState {
+            remote: SyncLabels { in_inbox: true, ..s.remote }
+            ..s
+        }),
+        .RemoteMarkRead => .Some(ReconcileState {
+            remote: SyncLabels { unread: false, ..s.remote }
+            ..s
+        }),
+        .RemoteMarkUnread => .Some(ReconcileState {
+            remote: SyncLabels { unread: true, ..s.remote }
+            ..s
+        }),
+        .RemoteToggleStar => .Some(ReconcileState {
+            remote: SyncLabels { starred: !s.remote.starred, ..s.remote }
+            ..s
+        }),
+        .RemoteNewReply => .Some(ReconcileState {
+            remote: SyncLabels { in_inbox: true, unread: true, ..s.remote }
+            remote_newer_msg: s.local_status == ThreadStatus.Snoozed
+            ..s
+        }),
+        .TokenExpire => match s.auth {
+            .Live => .Some(ReconcileState { auth: .Expired, ..s }),
+            .Expired => .None,
+        },
+        .TokenRefresh => match s.auth {
+            .Expired => .Some(ReconcileState { auth: .Live, ..s }),
+            .Live => .None,
+        },
+        .BootstrapBaseline => {
+            if s.auth != AuthSession.Live || s.has_baseline {
+                return .None
+            }
+            let base = SyncLabels {
+                in_inbox: s.remote.in_inbox
+                unread: s.local_unread
+                starred: if s.local_status == ThreadStatus.Inbox { s.local_pinned } else { s.remote.starred }
+            }
+            .Some(ReconcileState {
+                has_baseline: true
+                baseline: base
+                ..s
+            })
+        },
+        .ReconcilePush => {
+            if s.auth != AuthSession.Live || !s.has_baseline || !reconcile_has_local_drift(s) {
+                return .None
+            }
+            let desired = reconcile_desired_labels(s)
+            // Apply ONLY the fields that drifted locally so concurrent remote edits
+            // on untouched fields are preserved.
+            let next_remote = SyncLabels {
+                in_inbox: if desired.in_inbox != s.baseline.in_inbox { desired.in_inbox } else { s.remote.in_inbox }
+                unread: if desired.unread != s.baseline.unread { desired.unread } else { s.remote.unread }
+                starred: if desired.starred != s.baseline.starred { desired.starred } else { s.remote.starred }
+            }
+            .Some(ReconcileState {
+                remote: next_remote
+                baseline: desired
+                ..s
+            })
+        },
+        .ReconcilePull => {
+            // Strict Push-before-Pull guard: never overwrite unpushed local drift.
+            if s.auth != AuthSession.Live || !s.has_baseline || reconcile_has_local_drift(s) {
+                return .None
+            }
+            // Snooze protection: keep locally snoozed threads snoozed when Gmail
+            // simply reports !INBOX with no newer reply.
+            if s.local_status == ThreadStatus.Snoozed && !s.remote.in_inbox && !s.remote_newer_msg {
+                return .Some(ReconcileState {
+                    local_status: .Snoozed
+                    local_pinned: false
+                    local_unread: s.remote.unread
+                    baseline: s.remote
+                    remote_newer_msg: false
+                    ..s
+                })
+            }
+            let next_status = if s.remote.in_inbox { ThreadStatus.Inbox } else { ThreadStatus.Done }
+            let next_pinned = s.remote.in_inbox && s.remote.starred
+            .Some(ReconcileState {
+                local_status: next_status
+                local_pinned: next_pinned
+                local_unread: s.remote.unread
+                baseline: s.remote
+                remote_newer_msg: false
+                ..s
+            })
+        },
+    }
+}
+

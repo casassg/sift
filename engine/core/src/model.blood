@@ -92,6 +92,7 @@ pub struct AppState {
 @derive(std.Json, Eq, Show)
 pub struct GmailRawThread {
     pub id: str
+    pub history_id: str = ""
     pub subject: str = "(no subject)"
     pub from_name: str = ""
     pub from_email: str = ""

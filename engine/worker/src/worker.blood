@@ -1,0 +1,798 @@
+namespace sift_worker
+
+// Slim Worker -> Main Thread DTOs so `postMessage` never ships 500+ full HTML email bodies.
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadRowDto {
+    pub id: str
+    pub subject: str
+    pub sender_name: str
+    pub sender_email: str
+    pub snippet: str
+    pub status: str
+    pub pinned: bool = false
+    pub unread: bool = false
+    pub waiting_on: bool = false
+    pub snooze_label: str = ""
+    pub time_label: str = ""
+    pub day_group: str = "Today"
+    pub msg_count: u64 = 1
+    pub read_secs: u64 = 15
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StackGroupDto {
+    pub id: str
+    pub rule_id: str
+    pub kind: str
+    pub title: str
+    pub subtitle: str
+    pub count: u64
+    pub unread_count: u64
+    pub expanded: bool
+    pub latest_time: str
+    pub day_group: str = "Today"
+    pub threads: Vec<ThreadRowDto> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StreamEntryDto {
+    pub kind: str
+    pub day_group: str
+    pub thread: Option<ThreadRowDto> = Option.None
+    pub stack: Option<StackGroupDto> = Option.None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenMessageDto {
+    pub id: str
+    pub from_name: str
+    pub from_email: str
+    pub to_email: str
+    pub time_label: str
+    pub body: str
+    pub is_me: bool = false
+    pub is_html: bool = false
+    pub body_len: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenThreadDto {
+    pub id: str
+    pub subject: str
+    pub sender_name: str
+    pub sender_email: str
+    pub status: str
+    pub pinned: bool = false
+    pub waiting_on: bool = false
+    pub snooze_label: str = ""
+    pub read_secs: u64 = 15
+    pub messages: Vec<OpenMessageDto> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerStats {
+    pub engine: str = "bsqlite (Blood SQLite 3) + IndexedDB · Worker"
+    pub threads: u64 = 0
+    pub messages: u64 = 0
+    pub rules: u64 = 0
+    pub size_kb: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerMeta {
+    pub gmail_connected: bool = false
+    pub account_email: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerSnapshotPacket {
+    pub section: str
+    pub search: str
+    pub pinned_only: bool
+    pub counts: sift.SectionCounts
+    pub cleared_today: u64 = 0
+    pub total_inbox_read_secs: u64 = 0
+    pub pinned_threads: Vec<ThreadRowDto> = []
+    pub today_entries: Vec<StreamEntryDto> = []
+    pub yesterday_entries: Vec<StreamEntryDto> = []
+    pub this_week_entries: Vec<StreamEntryDto> = []
+    pub earlier_entries: Vec<StreamEntryDto> = []
+    pub flat_threads: Vec<ThreadRowDto> = []
+    pub stack_rules: Vec<sift.StackRule> = []
+    pub is_inbox_zero: bool = false
+    pub undo_label: str = ""
+    pub can_undo: bool = false
+    pub open_thread: Option<OpenThreadDto> = Option.None
+    pub gmail_connected: bool = false
+    pub account_email: str = ""
+    pub pending_reconcile_count: u64 = 0
+    pub stats: WorkerStats
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerOpenRequest {
+    pub now_ms: i64 = 0
+    pub legacy_state_json: str = ""
+    pub legacy_sync_states: Vec<sift.SyncBaseline> = []
+    pub legacy_pending_sends: Vec<sift.PendingSend> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerOpenResult {
+    pub handle: u64 = 0
+    pub meta: WorkerMeta
+    pub prefs_json: str = ""
+    pub stats: WorkerStats
+    pub pending_reconcile_count: u64 = 0
+    pub dirty: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerDispatchRequest {
+    pub action: sift.Action
+    pub query: sift.ViewQuery = sift.ViewQuery {}
+    pub auto_advance: bool = false
+    pub is_mobile: bool = false
+    pub open_thread_id: str = ""
+    pub upcoming_id: str = ""
+    pub section: str = "inbox"
+    pub now_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerDispatchResult {
+    pub toast: str = ""
+    pub can_undo: bool = false
+    pub focus_thread_id: str = ""
+    pub open_thread_id: str = ""
+    pub focused_key: str = ""
+    pub snapshot: WorkerSnapshotPacket
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerQueryRequest {
+    pub query: sift.ViewQuery = sift.ViewQuery {}
+    pub open_thread_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerBootstrapRequest {
+    pub inbox_refs: Vec<sift.InboxThreadRef> = []
+    pub now_ms: i64 = 0
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct WorkerBootstrapResult {
+    pub bootstrapped: u64 = 0
+    pub pending_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerPushPlanResult {
+    pub ops: Vec<sift.LabelDriftOp> = []
+    pub pending_sends: Vec<sift.PendingSend> = []
+    pub pending_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerAckPushRequest {
+    pub kind: str = ""
+    pub send_id: str = ""
+    pub baseline: Option<sift.SyncBaseline> = Option.None
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct WorkerAckResult {
+    pub pending_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerPlanPullRequest {
+    pub inbox_refs: Vec<sift.InboxThreadRef> = []
+    pub inbox_truncated: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerApplyPullRequest {
+    pub account_email: str = ""
+    pub known_senders: Vec<str> = []
+    pub fetched_threads: Vec<sift.GmailRawThread> = []
+    pub deleted_ids: Vec<str> = []
+    pub now_ms: i64 = 0
+    pub is_initial_chunk: bool = false
+    pub silent: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerApplyPullResult {
+    pub changed: bool = false
+    pub pulled_count: u64 = 0
+    pub new_inbox_count: u64 = 0
+    pub snoozed_preserved: u64 = 0
+    pub meta: WorkerMeta
+    pub stats: WorkerStats
+    pub pending_count: u64 = 0
+}
+
+pub struct WorkerHandle {
+    pub db: u64
+    pub state: sift.AppState
+    pub tables_dirty: bool = false
+    pub last_db_bytes: u64 = 0
+    pub next_send_seq: u64 = 1
+}
+
+priv fn to_row_dto(t: sift.Thread) -> ThreadRowDto {
+    ThreadRowDto {
+        id: t.id.clone()
+        subject: t.subject.clone()
+        sender_name: t.sender_name.clone()
+        sender_email: t.sender_email.clone()
+        snippet: t.snippet.clone()
+        status: t.status.clone()
+        pinned: t.pinned
+        unread: t.unread
+        waiting_on: t.waiting_on
+        snooze_label: t.snooze_label.clone()
+        time_label: t.time_label.clone()
+        day_group: t.day_group.clone()
+        msg_count: t.messages.len()
+        read_secs: t.read_secs
+    }
+}
+
+priv fn to_rows_dto(list: [sift.Thread]) -> Vec<ThreadRowDto> {
+    let out: Vec<ThreadRowDto> = []
+    for t in list {
+        out.push(to_row_dto(t))
+    }
+    move out
+}
+
+priv fn to_entries_dto(entries: [sift.StreamEntry]) -> Vec<StreamEntryDto> {
+    let out: Vec<StreamEntryDto> = []
+    for e in entries {
+        let th_dto: Option<ThreadRowDto> = match e.thread {
+            .Some(t) => .Some(to_row_dto(t)),
+            .None => .None,
+        }
+        let st_dto: Option<StackGroupDto> = match e.stack {
+            .Some(st) => .Some(StackGroupDto {
+                id: st.id.clone()
+                rule_id: st.rule_id.clone()
+                kind: st.kind.clone()
+                title: st.title.clone()
+                subtitle: st.subtitle.clone()
+                count: st.count
+                unread_count: st.unread_count
+                expanded: st.expanded
+                latest_time: st.latest_time.clone()
+                day_group: st.day_group.clone()
+                threads: to_rows_dto(st.threads.view_of())
+            }),
+            .None => .None,
+        }
+        out.push(StreamEntryDto {
+            kind: e.kind.clone()
+            day_group: e.day_group.clone()
+            thread: move th_dto
+            stack: move st_dto
+        })
+    }
+    move out
+}
+
+priv fn find_open_thread_dto(state: sift.AppState, id: str) -> Option<OpenThreadDto> {
+    if id.is_empty() { return .None }
+    for t in state.threads {
+        if t.id == id {
+            let msgs: Vec<OpenMessageDto> = []
+            for m in t.messages {
+                msgs.push(OpenMessageDto {
+                    id: m.id.clone()
+                    from_name: m.from_name.clone()
+                    from_email: m.from_email.clone()
+                    to_email: m.to_email.clone()
+                    time_label: m.time_label.clone()
+                    body: m.body.clone()
+                    is_me: m.is_me
+                    is_html: sift.looks_like_html(m.body)
+                    body_len: m.body.len()
+                })
+            }
+            return .Some(OpenThreadDto {
+                id: t.id.clone()
+                subject: t.subject.clone()
+                sender_name: t.sender_name.clone()
+                sender_email: t.sender_email.clone()
+                status: t.status.clone()
+                pinned: t.pinned
+                waiting_on: t.waiting_on
+                snooze_label: t.snooze_label.clone()
+                read_secs: t.read_secs
+                messages: move msgs
+            })
+        }
+    }
+    .None
+}
+
+priv fn build_stats(w: WorkerHandle) -> WorkerStats {
+    let msg_count: u64 = 0
+    for t in w.state.threads {
+        msg_count += t.messages.len()
+    }
+    let kb = (w.last_db_bytes + 512) / 1024
+    WorkerStats {
+        engine: "bsqlite (Blood SQLite 3) + IndexedDB · Worker"
+        threads: w.state.threads.len()
+        messages: msg_count
+        rules: w.state.stack_rules.len()
+        size_kb: if kb == 0 { 1 } else { kb }
+    }
+}
+
+priv fn compute_pending_count(w: WorkerHandle) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if !w.state.gmail_connected { return 0 }
+    let baselines = db_load_baselines(w.db)
+    let sends = db_load_pending_sends(w.db)
+    let plan = sift.reconcile_plan_push(w.state, sift.ReconcilePushPlanRequest {
+        baselines: move baselines
+        pending_send_count: sends.len()
+    })
+    plan.pending_count
+}
+
+priv fn build_snapshot_packet(w: WorkerHandle, query: sift.ViewQuery, open_id: str) -> WorkerSnapshotPacket needs { std.sys.Fs, std.sys.Clock } {
+    let snap = sift.build_snapshot(w.state, query)
+    let pending = compute_pending_count(w)
+    WorkerSnapshotPacket {
+        section: snap.section
+        search: snap.search
+        pinned_only: snap.pinned_only
+        counts: snap.counts
+        cleared_today: snap.cleared_today
+        total_inbox_read_secs: snap.total_inbox_read_secs
+        pinned_threads: to_rows_dto(snap.pinned_threads.view_of())
+        today_entries: to_entries_dto(snap.today_entries.view_of())
+        yesterday_entries: to_entries_dto(snap.yesterday_entries.view_of())
+        this_week_entries: to_entries_dto(snap.this_week_entries.view_of())
+        earlier_entries: to_entries_dto(snap.earlier_entries.view_of())
+        flat_threads: to_rows_dto(snap.flat_threads.view_of())
+        stack_rules: snap.stack_rules
+        is_inbox_zero: snap.is_inbox_zero
+        undo_label: snap.undo_label
+        can_undo: snap.can_undo
+        open_thread: find_open_thread_dto(w.state, open_id)
+        gmail_connected: w.state.gmail_connected
+        account_email: w.state.account_email.clone()
+        pending_reconcile_count: pending
+        stats: build_stats(w)
+    }
+}
+
+priv fn is_clearing_action(kind: str) -> bool {
+    kind == "mark_done" || kind == "toggle_done" || kind == "snooze_thread" ||
+    kind == "reply_and_done" || kind == "mute_sender" || kind == "unsubscribe_sender"
+}
+
+priv fn thread_status_of(state: sift.AppState, id: str) -> str {
+    for t in state.threads {
+        if t.id == id { return t.status.clone() }
+    }
+    ""
+}
+
+priv fn thread_unread_of(state: sift.AppState, id: str) -> bool {
+    for t in state.threads {
+        if t.id == id { return t.unread }
+    }
+    false
+}
+
+priv fn worker_meta(state: sift.AppState) -> WorkerMeta {
+    WorkerMeta {
+        gmail_connected: state.gmail_connected
+        account_email: state.account_email.clone()
+    }
+}
+
+pub fn worker_open_impl(saved_db: [u8], init_json: [u8]) -> (WorkerHandle, WorkerOpenResult) needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode_bytes<WorkerOpenRequest>(init_json) ?? WorkerOpenRequest {}
+    let db = db_open_image(saved_db)
+    db_ensure_schema(db)
+
+    let loaded_opt = db_load_meta(db, "state_json")
+    let raw_saved = match loaded_opt {
+        .Some(txt) => txt,
+        .None => req.legacy_state_json.clone(),
+    }
+
+    let dirty = false
+    let state = if !raw_saved.is_empty() {
+        let dec = try std.json.decode<sift.AppState>(raw_saved)
+        match dec {
+            .Ok(st) => {
+                if loaded_opt is .None { dirty = true }
+                move st
+            },
+            .Err(_) => {
+                dirty = true
+                sift.build_demo_state()
+            },
+        }
+    } else {
+        dirty = true
+        sift.build_demo_state()
+    }
+
+    if sift.migrate_stack_rules(mut state) {
+        dirty = true
+    }
+
+    if !req.legacy_sync_states.is_empty() && db_load_baselines(db).is_empty() {
+        db_upsert_baselines(db, req.legacy_sync_states.view_of())
+        dirty = true
+    }
+    if !req.legacy_pending_sends.is_empty() && db_load_pending_sends(db).is_empty() {
+        for op in req.legacy_pending_sends {
+            db_insert_pending_send(db, op)
+        }
+        dirty = true
+    }
+
+    let wake_res = sift.apply_action(move state, sift.Action {
+        kind: "wake_snoozed"
+        now_ms: req.now_ms
+    })
+    state = move wake_res.state
+    if !wake_res.toast.is_empty() {
+        dirty = true
+    }
+
+    let prefs_json = db_load_meta(db, "user_prefs") ?? ""
+    let w = WorkerHandle {
+        db: db
+        state: move state
+        tables_dirty: dirty
+        last_db_bytes: saved_db.len()
+        next_send_seq: 1
+    }
+    let meta = worker_meta(w.state)
+    let stats = build_stats(w)
+    let pending = compute_pending_count(w)
+    let res = WorkerOpenResult {
+        handle: 0
+        meta: meta
+        prefs_json: prefs_json
+        stats: stats
+        pending_reconcile_count: pending
+        dirty: dirty
+    }
+    (move w, move res)
+}
+
+pub fn worker_dispatch_impl(mut w: WorkerHandle, req: WorkerDispatchRequest) -> WorkerDispatchResult needs { std.sys.Fs, std.sys.Clock } {
+    let prev_email = ""
+    let prev_subj = ""
+    if !req.action.thread_id.is_empty() {
+        for t in w.state.threads {
+            if t.id == req.action.thread_id {
+                prev_email = t.sender_email.clone()
+                prev_subj = t.subject.clone()
+                break
+            }
+        }
+    }
+
+    let act = req.action
+    let act_kind = act.kind.clone()
+    let act_tid = act.thread_id.clone()
+    let act_body = act.body.clone()
+    let act_to = act.to_email.clone()
+    let act_subj = act.subject.clone()
+    let now_ms = if req.now_ms > 0 { req.now_ms } else { act.now_ms }
+
+    let res = sift.apply_action(std.mem.replace(mut w.state, sift.AppState {}), act)
+    w.state = move res.state
+    w.tables_dirty = true
+
+    if act_kind == "reset_demo" {
+        db_clear_sync_state(w.db)
+    } else if w.state.gmail_connected && act_kind != "import_gmail" {
+        if (act_kind == "reply_thread" || act_kind == "reply_and_done" || act_kind == "reply_and_wait") && !prev_email.is_empty() && !act_body.is_empty() {
+            let subj = if prev_subj.starts_with("Re:") { prev_subj } else { "Re: $prev_subj" }
+            let seq = w.next_send_seq
+            w.next_send_seq += 1
+            db_insert_pending_send(w.db, sift.PendingSend {
+                id: "send-$now_ms-$seq"
+                to_email: prev_email
+                subject: subj
+                body: act_body
+                thread_id: act_tid
+                created_ms: now_ms
+            })
+        } else if act_kind == "compose_thread" && !act_to.is_empty() && !act_body.is_empty() {
+            let seq = w.next_send_seq
+            w.next_send_seq += 1
+            db_insert_pending_send(w.db, sift.PendingSend {
+                id: "send-$now_ms-$seq"
+                to_email: act_to
+                subject: act_subj
+                body: act_body
+                thread_id: ""
+                created_ms: now_ms
+            })
+        }
+    }
+
+    let next_open = req.open_thread_id.clone()
+    let next_focus = ""
+    if !res.focus_thread_id.is_empty() {
+        next_open = res.focus_thread_id.clone()
+        next_focus = "thread:${res.focus_thread_id}"
+    } else if !req.open_thread_id.is_empty() && is_clearing_action(act_kind) {
+        let st = thread_status_of(w.state, req.open_thread_id)
+        if req.section == "inbox" && st != "inbox" {
+            if req.auto_advance && !req.is_mobile && !req.upcoming_id.is_empty() && thread_status_of(w.state, req.upcoming_id) == "inbox" {
+                next_open = req.upcoming_id.clone()
+                next_focus = "thread:${req.upcoming_id}"
+                if thread_unread_of(w.state, req.upcoming_id) {
+                    let rr = sift.apply_action(std.mem.replace(mut w.state, sift.AppState {}), sift.Action {
+                        kind: "mark_read"
+                        thread_id: req.upcoming_id.clone()
+                    })
+                    w.state = move rr.state
+                }
+            } else {
+                next_open = ""
+            }
+        }
+    }
+
+    let snap = build_snapshot_packet(w, req.query, next_open)
+    WorkerDispatchResult {
+        toast: res.toast
+        can_undo: res.can_undo
+        focus_thread_id: res.focus_thread_id
+        open_thread_id: next_open
+        focused_key: next_focus
+        snapshot: move snap
+    }
+}
+
+pub fn worker_bootstrap_impl(w: WorkerHandle, req: WorkerBootstrapRequest) -> WorkerBootstrapResult needs { std.sys.Fs, std.sys.Clock } {
+    let baselines = db_load_baselines(w.db)
+    let seeded = sift.reconcile_bootstrap_baselines(w.state, sift.ReconcileBootstrapRequest {
+        inbox_refs: req.inbox_refs.clone()
+        baselines: move baselines
+        now_ms: req.now_ms
+    })
+    let count = seeded.len()
+    if count > 0 {
+        db_upsert_baselines(w.db, seeded.view_of())
+    }
+    let pending = compute_pending_count(w)
+    WorkerBootstrapResult { bootstrapped: count, pending_count: pending }
+}
+
+pub fn worker_plan_push_impl(w: WorkerHandle) -> WorkerPushPlanResult needs { std.sys.Fs, std.sys.Clock } {
+    let baselines = db_load_baselines(w.db)
+    let sends = db_load_pending_sends(w.db)
+    let plan = sift.reconcile_plan_push(w.state, sift.ReconcilePushPlanRequest {
+        baselines: move baselines
+        pending_send_count: sends.len()
+    })
+    WorkerPushPlanResult {
+        ops: move plan.ops
+        pending_sends: move sends
+        pending_count: plan.pending_count
+    }
+}
+
+pub fn worker_ack_push_impl(w: WorkerHandle, req: WorkerAckPushRequest) -> WorkerAckResult needs { std.sys.Fs, std.sys.Clock } {
+    if req.kind == "send" {
+        db_delete_pending_send(w.db, req.send_id)
+    } else if req.kind == "label" {
+        if req.baseline is .Some(b) {
+            db_upsert_baselines(w.db, [b.clone()])
+        }
+    }
+    WorkerAckResult { pending_count: compute_pending_count(w) }
+}
+
+pub fn worker_plan_pull_impl(w: WorkerHandle, req: WorkerPlanPullRequest) -> sift.ReconcilePullPlan needs { std.sys.Fs, std.sys.Clock } {
+    let baselines = db_load_baselines(w.db)
+    sift.reconcile_plan_pull(w.state, sift.ReconcilePullPlanRequest {
+        inbox_refs: req.inbox_refs.clone()
+        baselines: move baselines
+        inbox_truncated: req.inbox_truncated
+    })
+}
+
+pub fn worker_apply_pull_impl(mut w: WorkerHandle, req: WorkerApplyPullRequest) -> WorkerApplyPullResult needs { std.sys.Fs, std.sys.Clock } {
+    let baselines = db_load_baselines(w.db)
+    let applied = sift.reconcile_apply_pull(std.mem.replace(mut w.state, sift.AppState {}), sift.ReconcilePullApplyRequest {
+        account_email: req.account_email.clone()
+        known_senders: req.known_senders.clone()
+        fetched_threads: req.fetched_threads.clone()
+        deleted_ids: req.deleted_ids.clone()
+        baselines: move baselines
+        now_ms: req.now_ms
+        is_initial_chunk: req.is_initial_chunk
+        silent: req.silent
+    })
+    w.state = move applied.state
+    if !applied.baseline_updates.is_empty() {
+        db_upsert_baselines(w.db, applied.baseline_updates.view_of())
+    }
+    if applied.changed || applied.pulled_count > 0 || !req.account_email.is_empty() {
+        w.tables_dirty = true
+    }
+    let meta = worker_meta(w.state)
+    let stats = build_stats(w)
+    let pending = compute_pending_count(w)
+    WorkerApplyPullResult {
+        changed: applied.changed
+        pulled_count: applied.pulled_count
+        new_inbox_count: applied.new_inbox_count
+        snoozed_preserved: applied.snoozed_preserved
+        meta: meta
+        stats: stats
+        pending_count: pending
+    }
+}
+
+pub fn worker_flush_export_impl(mut w: WorkerHandle, now_ms: i64, mut out: [u8]) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if w.tables_dirty {
+        let state_json = std.json.encode(w.state)
+        db_sync_state_tables(w.db, w.state, state_json, now_ms)
+        w.tables_dirty = false
+    }
+    let needed = db_export_image(w.db, mut out)
+    if needed > 0 { w.last_db_bytes = needed }
+    needed
+}
+
+// ============================================================================
+// WASM exports (`sift_worker_*`)
+// ============================================================================
+
+@export("sift_worker_open")
+pub fn sift_worker_open(saved_db: [u8], init_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let (w, res) = worker_open_impl(saved_db, init_json)
+        let handle = std.hot.box_new(move w)
+        let final_res = WorkerOpenResult { handle: handle, ..res }
+        sift.write_out_str(std.json.encode(final_res), mut out)
+    }
+}
+
+@export("sift_worker_close")
+pub fn sift_worker_close(handle: u64) -> u32 {
+    provide { std.sys.MemFs } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        db_close(w.db)
+        let _ = std.hot.try_box_drop<WorkerHandle>(handle)
+        1u32
+    }
+}
+
+@export("sift_worker_dispatch")
+pub fn sift_worker_dispatch(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let req = std.json.decode_bytes<WorkerDispatchRequest>(req_json) ?? WorkerDispatchRequest {
+            action: sift.Action { kind: "" }
+        }
+        let res = worker_dispatch_impl(mut w, req)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(res), mut out)
+    }
+}
+
+@export("sift_worker_query")
+pub fn sift_worker_query(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let req = std.json.decode_bytes<WorkerQueryRequest>(req_json) ?? WorkerQueryRequest {}
+        let res = build_snapshot_packet(w, req.query, req.open_thread_id)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(res), mut out)
+    }
+}
+
+@export("sift_worker_commands")
+pub fn sift_worker_commands(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+    let q = std.json.decode_bytes<sift.CommandQuery>(req_json) ?? sift.CommandQuery {}
+    let cmds = sift.search_commands(w.state, q)
+    let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+    sift.write_out_str(std.json.encode(cmds), mut out)
+}
+
+@export("sift_worker_save_prefs")
+pub fn sift_worker_save_prefs(handle: u64, prefs_json: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let txt = std.text.from_utf8_lossy(prefs_json)
+        db_save_meta(w.db, "user_prefs", txt)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        1u32
+    }
+}
+
+@export("sift_worker_reconcile_bootstrap")
+pub fn sift_worker_reconcile_bootstrap(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let req = std.json.decode_bytes<WorkerBootstrapRequest>(req_json) ?? WorkerBootstrapRequest {}
+        let res = worker_bootstrap_impl(w, req)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(res), mut out)
+    }
+}
+
+@export("sift_worker_reconcile_plan_push")
+pub fn sift_worker_reconcile_plan_push(handle: u64, mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let res = worker_plan_push_impl(w)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(res), mut out)
+    }
+}
+
+@export("sift_worker_reconcile_ack_push")
+pub fn sift_worker_reconcile_ack_push(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let req = std.json.decode_bytes<WorkerAckPushRequest>(req_json) ?? WorkerAckPushRequest {}
+        let res = worker_ack_push_impl(w, req)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(res), mut out)
+    }
+}
+
+@export("sift_worker_reconcile_plan_pull")
+pub fn sift_worker_reconcile_plan_pull(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let req = std.json.decode_bytes<WorkerPlanPullRequest>(req_json) ?? WorkerPlanPullRequest {}
+        let res = worker_plan_pull_impl(w, req)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(res), mut out)
+    }
+}
+
+@export("sift_worker_reconcile_apply_pull")
+pub fn sift_worker_reconcile_apply_pull(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let req = std.json.decode_bytes<WorkerApplyPullRequest>(req_json) ?? WorkerApplyPullRequest {}
+        let res = worker_apply_pull_impl(mut w, req)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(res), mut out)
+    }
+}
+
+@export("sift_worker_export_db")
+pub fn sift_worker_export_db(handle: u64, now_ms: i64, mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let needed = worker_flush_export_impl(mut w, now_ms, mut out)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        needed.to_u32()
+    }
+}
+
+@export("sift_worker_pending_count")
+pub fn sift_worker_pending_count(handle: u64) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let count = compute_pending_count(w)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        count.to_u32()
+    }
+}

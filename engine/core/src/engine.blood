@@ -112,6 +112,51 @@ priv fn id_in_list(ids: [str], target: str) -> bool {
     false
 }
 
+/// Migrate legacy stack rule ordering and ensure the built-in OTP rule is present.
+pub fn migrate_stack_rules(mut s: AppState) -> bool {
+    let changed = false
+    if s.stack_rules.is_empty() {
+        s.stack_rules = default_stack_rules()
+        return true
+    }
+    if s.stack_rules.get_view(0) is .Some(first_rule) {
+        if first_rule.id == "rule-new-sender" {
+            let reordered: Vec<StackRule> = []
+            let deferred_new: Vec<StackRule> = []
+            for r in move std.mem.take(mut s.stack_rules) {
+                if r.id == "rule-new-sender" {
+                    deferred_new.push(move r)
+                } else {
+                    reordered.push(move r)
+                }
+            }
+            for r in move deferred_new { reordered.push(move r) }
+            s.stack_rules = move reordered
+            changed = true
+        }
+    }
+    let has_otp_rule = false
+    for r in s.stack_rules {
+        if r.id == "rule-otp" || r.kind == "otp" { has_otp_rule = true }
+    }
+    if !has_otp_rule {
+        let with_otp: Vec<StackRule> = []
+        let inserted = false
+        for r in move std.mem.take(mut s.stack_rules) {
+            let is_waiting = r.id == "rule-waiting-on"
+            with_otp.push(move r)
+            if is_waiting && !inserted {
+                with_otp.push(default_otp_rule())
+                inserted = true
+            }
+        }
+        if !inserted { with_otp.push(default_otp_rule()) }
+        s.stack_rules = move with_otp
+        changed = true
+    }
+    changed
+}
+
 /// Core pure Blood state reducer. Every UI, keyboard, Stack Rule, or Gmail action flows through here.
 pub fn apply_action(move state: AppState, action: Action) -> DispatchResult {
     let s = move state
@@ -251,6 +296,7 @@ pub fn apply_action(move state: AppState, action: Action) -> DispatchResult {
             for t in mut s.threads {
                 if t.id == action.thread_id {
                     t.pinned = next_pin
+                    t.starred = next_pin
                     if next_pin {
                         t.status = "inbox"
                         t.waiting_on = false
@@ -554,68 +600,44 @@ pub fn apply_action(move state: AppState, action: Action) -> DispatchResult {
         let was_connected = s.gmail_connected
         let imported: u64 = 0
         let merged: Vec<Thread> = []
+        let seen_ids: Set<str> = Set.new<str>()
         if !was_connected {
             s.known_senders = []
             s.muted_senders = []
             s.undo_stack = []
             s.cleared_today = 0
         }
-        // Migrate legacy rule order where rule-new-sender ran first and swallowed newsletters/bursts.
-        if s.stack_rules.get_view(0) is .Some(first_rule) {
-            if first_rule.id == "rule-new-sender" {
-                let reordered: Vec<StackRule> = []
-                let deferred_new: Vec<StackRule> = []
-                for r in move s.stack_rules {
-                    if r.id == "rule-new-sender" {
-                        deferred_new.push(move r)
-                    } else {
-                        reordered.push(move r)
-                    }
-                }
-                for r in move deferred_new { reordered.push(move r) }
-                s.stack_rules = move reordered
-            }
-        }
-        // Ensure built-in One-time passwords rule exists for upgraded mailboxes.
-        let has_otp_rule = false
-        for r in s.stack_rules {
-            if r.id == "rule-otp" || r.kind == "otp" { has_otp_rule = true }
-        }
-        if !has_otp_rule {
-            let with_otp: Vec<StackRule> = []
-            let inserted = false
-            for r in move s.stack_rules {
-                let is_waiting = r.id == "rule-waiting-on"
-                with_otp.push(move r)
-                if is_waiting && !inserted {
-                    with_otp.push(default_otp_rule())
-                    inserted = true
-                }
-            }
-            if !inserted { with_otp.push(default_otp_rule()) }
-            s.stack_rules = move with_otp
+        let _ = migrate_stack_rules(mut s)
+        let known_ci: Set<str> = Set.new<str>()
+        for ks in s.known_senders {
+            known_ci.insert(to_ascii_lower(ks))
         }
         for ks in action.known_senders {
             let clean = ks.trim()
-            if !clean.is_empty() && !list_contains_ci(s.known_senders.view_of(), clean) {
+            let low = to_ascii_lower(clean)
+            if !clean.is_empty() && !known_ci.contains(low) {
+                known_ci.insert(move low)
                 s.known_senders.push(clean)
             }
         }
         for raw in action.gmail_threads {
             let th = gmail_to_thread(raw)
-            if (!th.unread || th.sent_by_me) && !th.sender_email.is_empty() && !list_contains_ci(s.known_senders.view_of(), th.sender_email) {
-                s.known_senders.push(th.sender_email.clone())
+            if (!th.unread || th.sent_by_me) && !th.sender_email.is_empty() {
+                let low = to_ascii_lower(th.sender_email)
+                if !known_ci.contains(low) {
+                    known_ci.insert(move low)
+                    s.known_senders.push(th.sender_email.clone())
+                }
             }
+            seen_ids.insert(th.id.clone())
             merged.push(move th)
             imported += 1
         }
         if was_connected {
             for existing in move s.threads {
-                let dup = false
-                for m in merged {
-                    if m.id == existing.id { dup = true }
+                if !seen_ids.contains(existing.id) {
+                    merged.push(move existing)
                 }
-                if !dup { merged.push(move existing) }
             }
         }
         s.threads = move merged

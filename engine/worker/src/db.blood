@@ -1,0 +1,336 @@
+namespace sift_worker
+
+// Thin, safe Blood SQLite 3 (`bsqlite`) storage layer running inside `sift_worker.wasm`.
+// All SQL execution stays strictly in Blood; JS stores only the exported raw SQLite bytes in IndexedDB.
+
+pub fn db_open_image(saved_bytes: [u8]) -> u64 needs { std.sys.Fs } {
+    let db: u64 = 0u64
+    if saved_bytes.len() > 0u64 {
+        let rc = bsqlite.c_bs_open_image(saved_bytes, bsqlite.ABI_WRITER, mut db)
+        if rc == bsqlite.ABI_OK && db != 0u64 {
+            return db
+        }
+    }
+    let empty: [u8; 0] = []
+    let rc2 = bsqlite.c_bs_open_image(empty, bsqlite.ABI_WRITER, mut db)
+    if rc2 == bsqlite.ABI_OK { db } else { 0u64 }
+}
+
+pub fn db_close(db: u64) needs { std.sys.Fs } {
+    if db != 0u64 {
+        let _ = bsqlite.c_bs_close(db)
+    }
+}
+
+pub fn db_export_image(db: u64, mut out: [u8]) -> u64 needs { std.sys.Fs } {
+    if db == 0u64 { return 0u64 }
+    let needed: u64 = 0u64
+    let rc = bsqlite.c_bs_export_image(db, mut out, mut needed)
+    if rc == bsqlite.ABI_OK || rc == bsqlite.ABI_RANGE {
+        needed
+    } else {
+        0u64
+    }
+}
+
+pub fn db_export_vec(db: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if db == 0u64 { return [] }
+    let none: [u8; 0] = []
+    let needed: u64 = 0u64
+    let rc = bsqlite.c_bs_export_image(db, mut none, mut needed)
+    if (rc != bsqlite.ABI_OK && rc != bsqlite.ABI_RANGE) || needed == 0u64 {
+        return []
+    }
+    let buf: Vec<u8> = Vec.filled(needed, 0u8)
+    let needed2: u64 = 0u64
+    let rc2 = bsqlite.c_bs_export_image(db, mut buf, mut needed2)
+    if rc2 == bsqlite.ABI_OK { move buf } else { [] }
+}
+
+pub fn db_exec(db: u64, sql: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if db == 0u64 { return false }
+    let bytes = std.bytes.of_str(sql)
+    bsqlite.c_bs_exec(db, bytes.view_of()) == bsqlite.ABI_OK
+}
+
+priv fn db_prepare(db: u64, sql: str) -> u64 needs { std.sys.Fs } {
+    if db == 0u64 { return 0u64 }
+    let stmt: u64 = 0u64
+    let bytes = std.bytes.of_str(sql)
+    let rc = bsqlite.c_bs_prepare(db, bytes.view_of(), mut stmt)
+    if rc == bsqlite.ABI_OK { stmt } else { 0u64 }
+}
+
+priv fn db_finalize(stmt: u64) needs { std.sys.Fs } {
+    if stmt != 0u64 {
+        let _ = bsqlite.c_bs_finalize(stmt)
+    }
+}
+
+priv fn db_reset(stmt: u64) needs { std.sys.Fs } {
+    if stmt != 0u64 {
+        let _ = bsqlite.c_bs_reset(stmt)
+    }
+}
+
+priv fn db_bind_text(stmt: u64, idx: u32, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let _ = bsqlite.c_bs_bind_text(stmt, idx, bytes.view_of())
+}
+
+priv fn db_bind_i64(stmt: u64, idx: u32, v: i64) {
+    let _ = bsqlite.c_bs_bind_int64(stmt, idx, v)
+}
+
+priv fn db_col_str(stmt: u64, col: u32) -> str {
+    let none: [u8; 0] = []
+    let needed: u64 = 0u64
+    let rc = bsqlite.c_bs_column_text(stmt, col, mut none, mut needed)
+    if (rc != bsqlite.ABI_OK && rc != bsqlite.ABI_RANGE) || needed == 0u64 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(needed, 0u8)
+    let needed2: u64 = 0u64
+    let rc2 = bsqlite.c_bs_column_text(stmt, col, mut buf, mut needed2)
+    if rc2 == bsqlite.ABI_OK {
+        std.text.from_utf8(buf) ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn db_col_i64(stmt: u64, col: u32) -> i64 {
+    let v: i64 = 0
+    let _ = bsqlite.c_bs_column_int64(stmt, col, mut v)
+    v
+}
+
+priv fn has_history_id_column(db: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let stmt = db_prepare(db, "PRAGMA table_info(gmail_sync_state)")
+    if stmt == 0u64 { return false }
+    defer db_finalize(stmt)
+    loop {
+        let rc = bsqlite.c_bs_step(stmt)
+        if rc != bsqlite.ABI_ROW { break }
+        if db_col_str(stmt, 1u32) == "remote_history_id" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn db_ensure_schema(db: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = db_exec(db, "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+    let _ = db_exec(db, "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender_name TEXT NOT NULL, sender_email TEXT NOT NULL, snippet TEXT NOT NULL, status TEXT NOT NULL, pinned INTEGER NOT NULL, unread INTEGER NOT NULL, waiting_on INTEGER NOT NULL, day_group TEXT NOT NULL, updated_ms INTEGER NOT NULL, payload_json TEXT NOT NULL);")
+    let _ = db_exec(db, "CREATE INDEX IF NOT EXISTS idx_threads_status_updated ON threads(status, updated_ms DESC);")
+    let _ = db_exec(db, "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, from_email TEXT NOT NULL, timestamp_ms INTEGER NOT NULL, body TEXT NOT NULL, is_me INTEGER NOT NULL);")
+    let _ = db_exec(db, "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, timestamp_ms ASC);")
+    let _ = db_exec(db, "CREATE TABLE IF NOT EXISTS stack_rules (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL, payload_json TEXT NOT NULL);")
+    let _ = db_exec(db, "CREATE TABLE IF NOT EXISTS gmail_sync_state (thread_id TEXT PRIMARY KEY, remote_in_inbox INTEGER NOT NULL, remote_unread INTEGER NOT NULL, remote_starred INTEGER NOT NULL, remote_history_id TEXT NOT NULL DEFAULT '', last_reconciled_ms INTEGER NOT NULL);")
+    let _ = db_exec(db, "CREATE TABLE IF NOT EXISTS pending_sends (id TEXT PRIMARY KEY, to_email TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, thread_id TEXT NOT NULL, created_ms INTEGER NOT NULL);")
+    if !has_history_id_column(db) {
+        let _ = db_exec(db, "ALTER TABLE gmail_sync_state ADD COLUMN remote_history_id TEXT NOT NULL DEFAULT '';")
+    }
+}
+
+pub fn db_load_meta(db: u64, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let stmt = db_prepare(db, "SELECT value FROM app_meta WHERE key = ? LIMIT 1")
+    if stmt == 0u64 { return .None }
+    defer db_finalize(stmt)
+    db_bind_text(stmt, 1u32, key)
+    let rc = bsqlite.c_bs_step(stmt)
+    if rc == bsqlite.ABI_ROW {
+        .Some(db_col_str(stmt, 0u32))
+    } else {
+        .None
+    }
+}
+
+pub fn db_save_meta(db: u64, key: str, value: str) needs { std.sys.Fs, std.sys.Clock } {
+    let stmt = db_prepare(db, "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)")
+    if stmt == 0u64 { return }
+    defer db_finalize(stmt)
+    db_bind_text(stmt, 1u32, key)
+    db_bind_text(stmt, 2u32, value)
+    let _ = bsqlite.c_bs_step(stmt)
+}
+
+pub fn db_sync_state_tables(db: u64, state: sift.AppState, state_json: str, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    if db == 0u64 { return }
+    if !db_exec(db, "BEGIN TRANSACTION") { return }
+
+    let meta_stmt = db_prepare(db, "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)")
+    if meta_stmt != 0u64 {
+        db_bind_text(meta_stmt, 1u32, "state_json")
+        db_bind_text(meta_stmt, 2u32, state_json)
+        let _ = bsqlite.c_bs_step(meta_stmt)
+        db_reset(meta_stmt)
+
+        db_bind_text(meta_stmt, 1u32, "account_email")
+        db_bind_text(meta_stmt, 2u32, state.account_email)
+        let _ = bsqlite.c_bs_step(meta_stmt)
+        db_reset(meta_stmt)
+
+        db_bind_text(meta_stmt, 1u32, "gmail_connected")
+        db_bind_text(meta_stmt, 2u32, if state.gmail_connected { "1" } else { "0" })
+        let _ = bsqlite.c_bs_step(meta_stmt)
+        db_reset(meta_stmt)
+
+        db_bind_text(meta_stmt, 1u32, "cleared_today")
+        db_bind_text(meta_stmt, 2u32, "${state.cleared_today}")
+        let _ = bsqlite.c_bs_step(meta_stmt)
+        db_reset(meta_stmt)
+
+        db_bind_text(meta_stmt, 1u32, "updated_at")
+        db_bind_text(meta_stmt, 2u32, "$now_ms")
+        let _ = bsqlite.c_bs_step(meta_stmt)
+        db_finalize(meta_stmt)
+    }
+
+    let _ = db_exec(db, "DELETE FROM threads")
+    let _ = db_exec(db, "DELETE FROM messages")
+    let ins_th = db_prepare(db, "INSERT OR REPLACE INTO threads (id, subject, sender_name, sender_email, snippet, status, pinned, unread, waiting_on, day_group, updated_ms, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    let ins_msg = db_prepare(db, "INSERT OR REPLACE INTO messages (id, thread_id, from_email, timestamp_ms, body, is_me) VALUES (?, ?, ?, ?, ?, ?)")
+    if ins_th != 0u64 {
+        for t in state.threads {
+            let t_json = std.json.encode(t)
+            db_bind_text(ins_th, 1u32, t.id)
+            db_bind_text(ins_th, 2u32, t.subject)
+            db_bind_text(ins_th, 3u32, t.sender_name)
+            db_bind_text(ins_th, 4u32, t.sender_email)
+            db_bind_text(ins_th, 5u32, t.snippet)
+            db_bind_text(ins_th, 6u32, t.status)
+            db_bind_i64(ins_th, 7u32, if t.pinned { 1 } else { 0 })
+            db_bind_i64(ins_th, 8u32, if t.unread { 1 } else { 0 })
+            db_bind_i64(ins_th, 9u32, if t.waiting_on { 1 } else { 0 })
+            db_bind_text(ins_th, 10u32, t.day_group)
+            db_bind_i64(ins_th, 11u32, t.updated_ms)
+            db_bind_text(ins_th, 12u32, t_json)
+            let _ = bsqlite.c_bs_step(ins_th)
+            db_reset(ins_th)
+
+            if ins_msg != 0u64 {
+                for m in t.messages {
+                    db_bind_text(ins_msg, 1u32, m.id)
+                    db_bind_text(ins_msg, 2u32, t.id)
+                    db_bind_text(ins_msg, 3u32, m.from_email)
+                    db_bind_i64(ins_msg, 4u32, m.timestamp_ms)
+                    db_bind_text(ins_msg, 5u32, m.body)
+                    db_bind_i64(ins_msg, 6u32, if m.is_me { 1 } else { 0 })
+                    let _ = bsqlite.c_bs_step(ins_msg)
+                    db_reset(ins_msg)
+                }
+            }
+        }
+        db_finalize(ins_th)
+    }
+    if ins_msg != 0u64 { db_finalize(ins_msg) }
+
+    let _ = db_exec(db, "DELETE FROM stack_rules")
+    let ins_rule = db_prepare(db, "INSERT OR REPLACE INTO stack_rules (id, kind, name, enabled, payload_json) VALUES (?, ?, ?, ?, ?)")
+    if ins_rule != 0u64 {
+        for r in state.stack_rules {
+            let r_json = std.json.encode(r)
+            db_bind_text(ins_rule, 1u32, r.id)
+            db_bind_text(ins_rule, 2u32, r.kind)
+            db_bind_text(ins_rule, 3u32, r.name)
+            db_bind_i64(ins_rule, 4u32, if r.enabled { 1 } else { 0 })
+            db_bind_text(ins_rule, 5u32, r_json)
+            let _ = bsqlite.c_bs_step(ins_rule)
+            db_reset(ins_rule)
+        }
+        db_finalize(ins_rule)
+    }
+
+    let _ = db_exec(db, "COMMIT")
+}
+
+pub fn db_load_baselines(db: u64) -> Vec<sift.SyncBaseline> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<sift.SyncBaseline> = []
+    let stmt = db_prepare(db, "SELECT thread_id, remote_in_inbox, remote_unread, remote_starred, remote_history_id, last_reconciled_ms FROM gmail_sync_state")
+    if stmt == 0u64 { return out }
+    defer db_finalize(stmt)
+    loop {
+        let rc = bsqlite.c_bs_step(stmt)
+        if rc != bsqlite.ABI_ROW { break }
+        out.push(sift.SyncBaseline {
+            thread_id: db_col_str(stmt, 0u32)
+            remote_in_inbox: db_col_i64(stmt, 1u32) != 0
+            remote_unread: db_col_i64(stmt, 2u32) != 0
+            remote_starred: db_col_i64(stmt, 3u32) != 0
+            remote_history_id: db_col_str(stmt, 4u32)
+            last_reconciled_ms: db_col_i64(stmt, 5u32)
+        })
+    }
+    move out
+}
+
+pub fn db_upsert_baselines(db: u64, entries: [sift.SyncBaseline]) needs { std.sys.Fs, std.sys.Clock } {
+    if db == 0u64 || entries.len() == 0u64 { return }
+    if !db_exec(db, "BEGIN TRANSACTION") { return }
+    let stmt = db_prepare(db, "INSERT OR REPLACE INTO gmail_sync_state (thread_id, remote_in_inbox, remote_unread, remote_starred, remote_history_id, last_reconciled_ms) VALUES (?, ?, ?, ?, ?, ?)")
+    if stmt != 0u64 {
+        for e in entries {
+            if e.thread_id.is_empty() { continue }
+            db_bind_text(stmt, 1u32, e.thread_id)
+            db_bind_i64(stmt, 2u32, if e.remote_in_inbox { 1 } else { 0 })
+            db_bind_i64(stmt, 3u32, if e.remote_unread { 1 } else { 0 })
+            db_bind_i64(stmt, 4u32, if e.remote_starred { 1 } else { 0 })
+            db_bind_text(stmt, 5u32, e.remote_history_id)
+            db_bind_i64(stmt, 6u32, e.last_reconciled_ms)
+            let _ = bsqlite.c_bs_step(stmt)
+            db_reset(stmt)
+        }
+        db_finalize(stmt)
+    }
+    let _ = db_exec(db, "COMMIT")
+}
+
+pub fn db_clear_sync_state(db: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if db == 0u64 { return }
+    let _ = db_exec(db, "DELETE FROM gmail_sync_state")
+    let _ = db_exec(db, "DELETE FROM pending_sends")
+}
+
+pub fn db_load_pending_sends(db: u64) -> Vec<sift.PendingSend> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<sift.PendingSend> = []
+    let stmt = db_prepare(db, "SELECT id, to_email, subject, body, thread_id, created_ms FROM pending_sends ORDER BY created_ms ASC")
+    if stmt == 0u64 { return out }
+    defer db_finalize(stmt)
+    loop {
+        let rc = bsqlite.c_bs_step(stmt)
+        if rc != bsqlite.ABI_ROW { break }
+        out.push(sift.PendingSend {
+            id: db_col_str(stmt, 0u32)
+            to_email: db_col_str(stmt, 1u32)
+            subject: db_col_str(stmt, 2u32)
+            body: db_col_str(stmt, 3u32)
+            thread_id: db_col_str(stmt, 4u32)
+            created_ms: db_col_i64(stmt, 5u32)
+        })
+    }
+    move out
+}
+
+pub fn db_insert_pending_send(db: u64, op: sift.PendingSend) needs { std.sys.Fs, std.sys.Clock } {
+    if db == 0u64 || op.id.is_empty() || op.to_email.is_empty() || op.body.is_empty() { return }
+    let stmt = db_prepare(db, "INSERT OR REPLACE INTO pending_sends (id, to_email, subject, body, thread_id, created_ms) VALUES (?, ?, ?, ?, ?, ?)")
+    if stmt == 0u64 { return }
+    defer db_finalize(stmt)
+    db_bind_text(stmt, 1u32, op.id)
+    db_bind_text(stmt, 2u32, op.to_email)
+    db_bind_text(stmt, 3u32, op.subject)
+    db_bind_text(stmt, 4u32, op.body)
+    db_bind_text(stmt, 5u32, op.thread_id)
+    db_bind_i64(stmt, 6u32, op.created_ms)
+    let _ = bsqlite.c_bs_step(stmt)
+}
+
+pub fn db_delete_pending_send(db: u64, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    if db == 0u64 || id.is_empty() { return }
+    let stmt = db_prepare(db, "DELETE FROM pending_sends WHERE id = ?")
+    if stmt == 0u64 { return }
+    defer db_finalize(stmt)
+    db_bind_text(stmt, 1u32, id)
+    let _ = bsqlite.c_bs_step(stmt)
+}

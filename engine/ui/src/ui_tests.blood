@@ -1,0 +1,56 @@
+namespace sift_ui
+
+test "UI handles compose word count, snooze presets, modal open/close, and scroll deferral" {
+    let s = State { ready: true }
+    let cmds = web.Cmds.new<Msg>()
+
+    // Open compose and update body -> live Blood compose stats
+    assert on(mut s, .OpenCompose, web.Event.empty(), mut cmds)
+    assert s.active_modal == .Compose
+    assert on(mut s, .ComposeBodyInput, web.Event.text(web.EVENT_INPUT, "one two three four"), mut cmds)
+    assert sift.compute_compose_stats(s.compose_body).words == 4
+
+    // Close modal via port
+    assert notify(mut s, web.HostEvent.Port(web.PortEvent { id: "sift-host-port", event: "modal_closed", data: "dialog-compose" }), mut cmds)
+    assert s.active_modal == .None
+
+    // Silent pull while scrolling sets deferred_refresh instead of querying immediately
+    assert !notify(mut s, web.HostEvent.Port(web.PortEvent { id: "sift-host-port", event: "scroll_state", data: "1" }), mut cmds)
+    assert s.is_scrolling
+    let pull_json = "{\"changed\":true,\"new_inbox_count\":2,\"silent\":true,\"is_progress_chunk\":false,\"loaded\":2,\"total\":2}"
+    assert notify(mut s, web.HostEvent.Port(web.PortEvent { id: "sift-host-port", event: "pull_applied", data: pull_json }), mut cmds)
+    assert s.deferred_refresh
+    assert s.toast_visible
+    assert s.toast_msg == "2 new messages"
+
+    // Scroll end clears deferred_refresh and flushes query command
+    cmds.clear()
+    let _ = notify(mut s, web.HostEvent.Port(web.PortEvent { id: "sift-host-port", event: "scroll_state", data: "0" }), mut cmds)
+    assert !s.is_scrolling
+    assert !s.deferred_refresh
+    assert !cmds.host.is_empty()
+
+    // Draw renders full Sift shell without trapping
+    let v = web.View.new<Msg>()
+    draw(s, mut v)
+    assert v.has_events()
+}
+
+test "UI keyboard shortcuts trigger Cmd+K, G+D navigation, and Compose" {
+    let s = State { ready: true }
+    let cmds = web.Cmds.new<Msg>()
+
+    let cmd_k = web.KeyEvent { key: "k", code: "KeyK", mods: web.MOD_META, repeat: false, composing: false, in_editable: false, in_control: false }
+    assert notify(mut s, web.HostEvent.WindowKey(1u32, cmd_k), mut cmds)
+    assert s.active_modal == .Cmd
+    assert on(mut s, .CloseModal, web.Event.empty(), mut cmds)
+    assert s.active_modal == .None
+
+    let g_key = web.KeyEvent { key: "g", code: "KeyG", mods: 0u32, repeat: false, composing: false, in_editable: false, in_control: false }
+    let _ = notify(mut s, web.HostEvent.WindowKey(1u32, g_key), mut cmds)
+    assert s.go_chord_active
+    let d_key = web.KeyEvent { key: "d", code: "KeyD", mods: 0u32, repeat: false, composing: false, in_editable: false, in_control: false }
+    assert notify(mut s, web.HostEvent.WindowKey(1u32, d_key), mut cmds)
+    assert s.section == .Done
+    assert !s.go_chord_active
+}

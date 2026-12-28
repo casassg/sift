@@ -1,0 +1,643 @@
+namespace sift_ui
+
+// All 8 dialogs kept stably mounted inside `#sift-app` and opened/closed via `modal` hook port.
+
+priv fn rule_kind_label(kind: str) -> str {
+    if kind == "otp" { "One-time password" }
+    else if kind == "same_sender" { "Same sender" }
+    else if kind == "new_sender" { "New sender" }
+    else if kind == "waiting_on" { "Waiting on" }
+    else if kind == "unsubscribe" { "Unsubscribe" }
+    else { "Custom" }
+}
+
+priv struct DialogMeta {
+    id: str
+    cls: str
+    closedby: str
+    label_id: str
+}
+
+priv fn draw_dialog_shell(meta: DialogMeta, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    let id = meta.id
+    v.dialog { v =>
+        v.key("dlg:$id")
+        v.id(id)
+        v.class(meta.cls)
+        v.attr("closedby", meta.closedby)
+        v.aria("labelledby", meta.label_id)
+        v.hook("modal")
+        body(mut v)
+    }
+}
+
+priv fn draw_font_btn(s: State, choice: FontChoice, sample_style: str, pair: str, mut v: web.View<Msg>) {
+    let active = s.font == choice
+    v.button { v =>
+        v.type_attr("button")
+        v.class(if active { "font-choice is-active" } else { "font-choice" })
+        v.aria("pressed", if active { "true" } else { "false" })
+        v.on_click(.FontPick(choice))
+        v.span { v => v.class("font-sample"); v.style_attr(sample_style); v.text("Aa") }
+        v.span { v =>
+            v.class("font-meta")
+            v.span { v => v.class("font-name"); v.text(choice.label()) }
+            v.span { v => v.class("font-pair"); v.text(pair) }
+        }
+    }
+}
+
+priv fn draw_accent_btn(s: State, choice: AccentChoice, swatch: str, title: str, mut v: web.View<Msg>) {
+    let active = s.accent == choice
+    v.button { v =>
+        v.type_attr("button")
+        v.class(if active { "accent-swatch is-active" } else { "accent-swatch" })
+        v.aria("pressed", if active { "true" } else { "false" })
+        v.title_attr(title)
+        v.on_click(.AccentPick(choice))
+        v.span { v => v.class("swatch-dot"); v.style_attr("--swatch:$swatch") }
+        v.span { v => v.text(choice.label()) }
+    }
+}
+
+pub fn draw_all_modals(s: State, mut v: web.View<Msg>) {
+    // 1. Command Palette
+    draw_dialog_shell(DialogMeta { id: "dialog-cmd", cls: "modal modal-cmd", closedby: "any", label_id: "cmd-title" }, mut v) { v =>
+        v.h1 { v => v.id("cmd-title"); v.class("sr-only"); v.text("Command palette") }
+        v.div { v =>
+            v.class("cmd-input-row")
+            icon_search("15", mut v)
+            v.input { v =>
+                v.type_attr("text")
+                v.id("cmd-input")
+                v.placeholder("Jump to a thread or run a command…")
+                v.attr("autocomplete", "off")
+                v.aria_label("Filter commands")
+                v.value_prop(s.cmd_query)
+                v.on_input(.CmdInput)
+                v.on_keydown(.CmdKeyDown)
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("icon-btn")
+                v.aria_label("Close")
+                v.on_click(.CloseModal)
+                v.kbd { v => v.text("Esc") }
+            }
+        }
+        v.div { v =>
+            v.class("cmd-results")
+            v.id("cmd-results")
+            v.role("listbox")
+            v.aria_label("Commands")
+            if s.cmd_items.is_empty() {
+                v.div { v => v.class("empty-state"); v.style_attr("padding:24px;"); v.text("No matching commands.") }
+            } else {
+                for i in 0..s.cmd_items.len() {
+                    let item = s.cmd_items[i]
+                    let sel = i.to_u32() == s.cmd_index
+                    v.button { v =>
+                        v.key("cmd:${item.id}")
+                        v.type_attr("button")
+                        v.class(if sel { "cmd-item is-selected" } else { "cmd-item" })
+                        v.role("option")
+                        v.aria("selected", if sel { "true" } else { "false" })
+                        v.on_click(.CmdPick(i.to_u32()))
+                        v.span { v =>
+                            v.class("cmd-item-left")
+                            v.span { v => v.class("cmd-item-title"); v.text(item.title) }
+                            v.span { v => v.class("cmd-item-sub"); v.text(item.subtitle) }
+                        }
+                        v.span { v =>
+                            v.class("cmd-item-right")
+                            v.span { v => v.class("cmd-cat"); v.text(item.category) }
+                            if !item.shortcut.is_empty() {
+                                v.kbd { v => v.text(item.shortcut) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Snooze Picker
+    draw_dialog_shell(DialogMeta { id: "dialog-snooze", cls: "modal modal-sm", closedby: "any", label_id: "snooze-title" }, mut v) { v =>
+        v.div { v =>
+            v.class("modal-header")
+            v.h1 { v => v.id("snooze-title"); v.text("Snooze until") }
+            v.button { v => v.type_attr("button"); v.class("icon-btn"); v.aria_label("Close"); v.on_click(.CloseModal); icon_close("16", mut v) }
+        }
+        v.p { v => v.class("modal-subtitle"); v.id("snooze-target-label"); v.text(s.snooze_target_label) }
+        v.div { v =>
+            v.class("snooze-options")
+            v.id("snooze-options")
+            v.button { v =>
+                v.type_attr("button"); v.class("snooze-opt"); v.on_click(.SnoozePick(.Later))
+                v.span { v => v.text("Later today") }
+                v.span { v => v.class("snooze-opt-meta"); v.text("6:00 PM "); v.kbd { v => v.class("desktop-only"); v.text("1") } }
+            }
+            v.button { v =>
+                v.type_attr("button"); v.class("snooze-opt"); v.on_click(.SnoozePick(.Tomorrow))
+                v.span { v => v.text("Tomorrow morning") }
+                v.span { v => v.class("snooze-opt-meta"); v.text("8:00 AM "); v.kbd { v => v.class("desktop-only"); v.text("2") } }
+            }
+            v.button { v =>
+                v.type_attr("button"); v.class("snooze-opt"); v.on_click(.SnoozePick(.Weekend))
+                v.span { v => v.text("This weekend") }
+                v.span { v => v.class("snooze-opt-meta"); v.text("Sat, 9:00 AM "); v.kbd { v => v.class("desktop-only"); v.text("3") } }
+            }
+            v.button { v =>
+                v.type_attr("button"); v.class("snooze-opt"); v.on_click(.SnoozePick(.NextWeek))
+                v.span { v => v.text("Next week") }
+                v.span { v => v.class("snooze-opt-meta"); v.text("Mon, 8:00 AM "); v.kbd { v => v.class("desktop-only"); v.text("4") } }
+            }
+        }
+    }
+
+    // 3. Full-page Zen Compose (live Blood word count & reading time!)
+    draw_dialog_shell(DialogMeta { id: "dialog-compose", cls: "modal compose-zen", closedby: "closerequest", label_id: "compose-title" }, mut v) { v =>
+        v.h1 { v => v.id("compose-title"); v.class("sr-only"); v.text("New message") }
+        let cs = sift.compute_compose_stats(s.compose_body)
+        v.form { v =>
+            v.id("compose-form")
+            v.class("zen-compose-form")
+            v.on_submit(.ComposeSubmit)
+            v.header { v =>
+                v.class("zen-compose-bar")
+                v.button { v =>
+                    v.type_attr("button"); v.class("zen-discard-btn"); v.aria_label("Discard draft"); v.on_click(.ComposeDiscard)
+                    icon_arrow_left("16", mut v)
+                    v.span { v => v.text("Discard") }
+                    v.kbd { v => v.class("desktop-only"); v.text("Esc") }
+                }
+                v.span { v =>
+                    v.class(if cs.words > 0 { "zen-compose-stats is-visible" } else { "zen-compose-stats" })
+                    v.id("compose-stats")
+                    v.aria("live", "polite")
+                    v.text(cs.label)
+                }
+                v.button { v =>
+                    v.type_attr("submit"); v.class("btn-primary zen-send-btn")
+                    v.span { v => v.text("Send") }
+                    v.kbd { v => v.class("desktop-only"); v.text("⌘↵") }
+                }
+            }
+            v.div { v =>
+                v.class("zen-compose-scroll")
+                v.div { v =>
+                    v.class("zen-compose-sheet")
+                    v.label { v =>
+                        v.class("zen-to-row")
+                        v.span { v => v.class("zen-to-label"); v.text("To") }
+                        v.input { v =>
+                            v.type_attr("email"); v.id("compose-to"); v.placeholder("recipient@example.com")
+                            v.attr("autocomplete", "email"); v.required(true)
+                            v.value_prop(s.compose_to); v.on_input(.ComposeToInput)
+                        }
+                    }
+                    v.input { v =>
+                        v.type_attr("text"); v.id("compose-subject"); v.class("zen-subject-input")
+                        v.placeholder("Subject"); v.aria_label("Subject")
+                        v.value_prop(s.compose_subject); v.on_input(.ComposeSubjectInput)
+                    }
+                    v.textarea { v =>
+                        v.id("compose-body"); v.class("zen-body-input")
+                        v.placeholder("Begin writing…"); v.aria_label("Message body"); v.required(true)
+                        v.value_prop(s.compose_body); v.on_input(.ComposeBodyInput); v.on_keydown(.ComposeBodyKeyDown)
+                    }
+                }
+            }
+            v.footer { v =>
+                v.class("zen-compose-footer desktop-only")
+                v.span { v => v.text("5-second undo after sending") }
+                v.span { v => v.text("Press "); v.kbd { v => v.text("⌘↵") }; v.text(" to send") }
+            }
+        }
+    }
+
+    // 4. Onboarding
+    draw_dialog_shell(DialogMeta { id: "dialog-onboarding", cls: "modal modal-md onboarding-modal", closedby: "any", label_id: "onboarding-title" }, mut v) { v =>
+        v.div { v =>
+            v.class("onboarding-step")
+            v.hidden(s.onboarding_step != 1u8)
+            v.div { v =>
+                v.class("onboarding-top")
+                v.span { v => v.class("brand-mark onboarding-mark"); v.aria_hidden(); icon_brand_check("18", "2.4", mut v) }
+                v.button { v => v.type_attr("button"); v.class("icon-btn"); v.aria_label("Close"); v.on_click(.OnboardingDismiss); icon_close("16", mut v) }
+            }
+            v.h1 { v => v.id("onboarding-title"); v.class("onboarding-title"); v.text("A calmer inbox, running entirely on your device.") }
+            v.p { v => v.class("onboarding-lead"); v.text("Sift has no mail server of its own. It is a static client-side app that speaks directly to Google's Gmail API from your browser.") }
+            v.div { v =>
+                v.class("onboarding-facts")
+                v.div { v =>
+                    v.class("onboarding-fact"); v.span { v => v.class("fact-dot"); v.aria_hidden() }
+                    v.div { v =>
+                        v.div { v => v.class("fact-title"); v.text("Direct browser-to-Gmail sync") }
+                        v.div { v => v.class("fact-desc"); v.text("Your emails and OAuth tokens stay between your browser and Google — never stored on a third-party backend.") }
+                    }
+                }
+                v.div { v =>
+                    v.class("onboarding-fact"); v.span { v => v.class("fact-dot"); v.aria_hidden() }
+                    v.div { v =>
+                        v.div { v => v.class("fact-title"); v.text("Blood UI + Blood SQLite 3 (bsqlite)") }
+                        v.div { v => v.class("fact-desc"); v.text("UI, reconciler, and offline SQLite 3 cache all run in Blood WebAssembly inside your browser.") }
+                    }
+                }
+                v.div { v =>
+                    v.class("onboarding-fact"); v.span { v => v.class("fact-dot"); v.aria_hidden() }
+                    v.div { v =>
+                        v.div { v => v.class("fact-title"); v.text("Revoke anytime") }
+                        v.div { v => v.class("fact-desc"); v.text("Sign in with Google OAuth 2.0 when ready, or try the sample mailbox first with zero account required.") }
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("onboarding-actions")
+                v.button { v => v.type_attr("button"); v.class("btn-primary"); v.on_click(.OnboardingNext); v.text("Connect Gmail") }
+                v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.OnboardingDismiss); v.text("Explore sample inbox") }
+            }
+        }
+        v.div { v =>
+            v.class("onboarding-step")
+            v.hidden(s.onboarding_step != 2u8)
+            v.div { v =>
+                v.class("onboarding-top")
+                v.button { v =>
+                    v.type_attr("button"); v.class("btn-ghost onboarding-back"); v.on_click(.OnboardingBack)
+                    icon_arrow_left("15", mut v); v.span { v => v.text("Back") }
+                }
+                v.button { v => v.type_attr("button"); v.class("icon-btn"); v.aria_label("Close"); v.on_click(.OnboardingDismiss); icon_close("16", mut v) }
+            }
+            v.h2 { v => v.class("onboarding-title"); v.text("Sign in with Google") }
+            v.p { v => v.class("onboarding-lead"); v.text("Your browser connects directly to Gmail over Google OAuth 2.0. No Sift server ever sees your tokens or messages.") }
+            v.form { v =>
+                v.id("onboarding-gmail-form")
+                v.class("onboarding-form")
+                v.on_submit(.OnboardingSubmit)
+                v.div { v => v.class("gmail-error"); v.hidden(s.onboarding_error.is_empty()); v.text(s.onboarding_error) }
+                v.div { v =>
+                    v.class("onboarding-actions")
+                    v.button { v =>
+                        v.type_attr("submit"); v.class("btn-primary"); v.disabled(s.onboarding_busy)
+                        v.text(if s.onboarding_busy { "Connecting…" } else { "Continue with Google" })
+                    }
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.OnboardingDismiss); v.text("Use sample inbox") }
+                }
+                v.details { v =>
+                    v.class("onboarding-advanced")
+                    v.summary { v => v.text("Advanced: use a custom Google Cloud Client ID") }
+                    v.div { v =>
+                        v.class("onboarding-advanced-body")
+                        v.div { v =>
+                            v.class("origin-box")
+                            v.span { v => v.class("origin-label"); v.text("Authorized JavaScript origin") }
+                            v.div { v =>
+                                v.class("origin-row")
+                                v.code { v => v.text(s.origin_url) }
+                                v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.OnboardingCopyOrigin); v.text("Copy") }
+                            }
+                        }
+                        v.label { v =>
+                            v.class("stack-field")
+                            v.span { v => v.class("field-label"); v.text("Google Cloud OAuth Web Client ID") }
+                            v.input { v =>
+                                v.type_attr("text"); v.placeholder("1234567890-abc.apps.googleusercontent.com")
+                                v.attr("autocomplete", "off"); v.value_prop(s.client_id); v.on_input(.OnboardingClientIdInput)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Settings & Gmail
+    draw_dialog_shell(DialogMeta { id: "dialog-gmail", cls: "modal modal-md", closedby: "any", label_id: "gmail-title" }, mut v) { v =>
+        v.div { v =>
+            v.class("modal-header")
+            v.h1 { v => v.id("gmail-title"); v.text("Settings & Gmail") }
+            v.button { v => v.type_attr("button"); v.class("icon-btn"); v.aria_label("Close"); v.on_click(.CloseModal); icon_close("16", mut v) }
+        }
+        v.div { v =>
+            v.class("gmail-modal-body")
+            v.div { v =>
+                v.class("pref-section")
+                v.div { v => v.class("pref-title"); v.text("Font") }
+                v.div { v => v.class("pref-desc"); v.text("Choose the typographic tone for reading and triage.") }
+                v.div { v =>
+                    v.class("font-grid"); v.id("pref-font-picker"); v.role("group"); v.aria_label("Font family")
+                    draw_font_btn(s, .Sans, "font-family: 'Inter', sans-serif;", "Inter", mut v)
+                    draw_font_btn(s, .Editorial, "font-family: 'Newsreader', Georgia, serif;", "Newsreader & Jakarta", mut v)
+                    draw_font_btn(s, .Literary, "font-family: 'Lora', Georgia, serif;", "Lora & Jakarta", mut v)
+                    draw_font_btn(s, .Mono, "font-family: 'IBM Plex Mono', monospace;", "IBM Plex Mono & Sans", mut v)
+                }
+            }
+            v.div { v => v.class("pref-divider") }
+            v.div { v =>
+                v.class("pref-section")
+                v.div { v =>
+                    v.class("pref-row")
+                    v.div { v =>
+                        v.div { v => v.class("pref-title"); v.text("Accent color") }
+                        v.div { v => v.class("pref-desc"); v.text("Tuned for both daylight and dark study modes.") }
+                    }
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.ToggleTheme); v.text("Light / Dark") }
+                }
+                v.div { v =>
+                    v.class("accent-swatches"); v.id("pref-accent-picker"); v.role("group"); v.aria_label("Accent color")
+                    draw_accent_btn(s, .Pine, "#1B5E4B", "Botanical Pine", mut v)
+                    draw_accent_btn(s, .Cobalt, "#2457C5", "Cobalt Ink", mut v)
+                    draw_accent_btn(s, .Terracotta, "#B54A2A", "Terracotta", mut v)
+                    draw_accent_btn(s, .Plum, "#6D3B8E", "Deep Plum", mut v)
+                    draw_accent_btn(s, .Ochre, "#9A5B13", "Amber Ochre", mut v)
+                    draw_accent_btn(s, .Graphite, "#2E3742", "Graphite", mut v)
+                }
+            }
+            v.div { v => v.class("pref-divider") }
+            v.div { v =>
+                v.class("pref-row")
+                v.div { v =>
+                    v.div { v => v.class("pref-title"); v.text("Auto-advance when triaging") }
+                    v.div { v => v.class("pref-desc"); v.text("Move straight to the next thread after marking done or snoozing.") }
+                }
+                v.input { v => v.type_attr("checkbox"); v.id("pref-auto-advance"); v.checked_prop(s.auto_advance); v.on_change(.ToggleAutoAdvance) }
+            }
+            v.div { v => v.class("pref-divider") }
+            v.div { v =>
+                v.class("pref-row")
+                v.div { v =>
+                    v.div { v => v.class("pref-title"); v.text("Mailbox views") }
+                    v.div { v => v.class("pref-desc"); v.text("Jump directly to pinned, sent mail, or the client-side setup guide.") }
+                }
+                v.div { v =>
+                    v.style_attr("display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;")
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.SetSection(.Pinned)); v.text("Pinned") }
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.SetSection(.Sent)); v.text("Sent") }
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.OpenOnboarding); v.text("Setup guide") }
+                }
+            }
+            v.div { v => v.class("pref-divider"); v.hidden(s.pwa_installed) }
+            v.div { v =>
+                v.class("pref-row"); v.hidden(s.pwa_installed)
+                v.div { v =>
+                    v.div { v => v.class("pref-title"); v.text("Install Sift app") }
+                    v.div { v => v.class("pref-desc"); v.text("Run Sift in its own window on desktop or Home Screen with offline SQLite cache.") }
+                }
+                v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.TriggerInstallPwa); v.text("Install") }
+            }
+            v.div { v => v.class("pref-divider") }
+            let cache_txt = "${s.stats.engine} (${s.stats.threads} threads, ${s.stats.messages} msgs, ${s.stats.size_kb} KB)"
+            v.p { v =>
+                v.class("modal-copy")
+                v.text("Connect your Gmail account directly from the browser using Google OAuth 2.0 (zero mail server). Blood WebAssembly (")
+                v.span { v => v.id("about-engine-speed"); v.text(s.last_exec_ms) }
+                v.text(") · Cache: ")
+                v.span { v => v.id("about-sqlite-status"); v.text(cache_txt) }
+                v.text(".")
+            }
+            v.form { v =>
+                v.id("gmail-connect-form"); v.class("modal-form"); v.style_attr("padding:0 0 16px;")
+                v.on_submit(.SettingsGmailSubmit)
+                v.label { v =>
+                    v.class("stack-field")
+                    v.span { v => v.class("field-label"); v.text("Google Cloud OAuth Web Client ID") }
+                    v.input { v =>
+                        v.type_attr("text"); v.id("gmail-client-id")
+                        v.placeholder("1234567890-abc.apps.googleusercontent.com")
+                        v.attr("autocomplete", "off"); v.value_prop(s.client_id); v.on_input(.SettingsClientIdInput)
+                    }
+                }
+                v.div { v => v.class("gmail-error"); v.id("gmail-error"); v.hidden(s.gmail_error.is_empty()); v.text(s.gmail_error) }
+                v.div { v =>
+                    v.class("modal-footer")
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.ResetDemo); v.text("Restore sample mail") }
+                    let btn_lbl = if s.gmail_busy {
+                        if s.gmail_connected { "Syncing…" } else { "Connecting…" }
+                    } else {
+                        if s.gmail_connected { "Sync Gmail" } else { "Connect Gmail" }
+                    }
+                    v.button { v => v.type_attr("submit"); v.class("btn-primary"); v.id("btn-gmail-authorize"); v.disabled(s.gmail_busy); v.text(btn_lbl) }
+                }
+            }
+        }
+    }
+
+    // 6. Stack Rules Studio
+    draw_dialog_shell(DialogMeta { id: "dialog-rules", cls: "modal modal-lg", closedby: "any", label_id: "rules-title" }, mut v) { v =>
+        v.div { v =>
+            v.class("modal-header")
+            v.div { v =>
+                v.h1 { v => v.id("rules-title"); v.text("Stack rules") }
+                v.p { v => v.class("modal-header-sub"); v.text("Automatically group quiet mail into calm stacks. Everything updates live.") }
+            }
+            v.button { v => v.type_attr("button"); v.class("icon-btn"); v.aria_label("Close"); v.on_click(.CloseModal); icon_close("16", mut v) }
+        }
+        v.div { v =>
+            v.class("rules-body")
+            v.div { v =>
+                v.class("rules-list")
+                v.id("rules-list")
+                for i in 0..s.stack_rules.len() {
+                    let r = s.stack_rules[i]
+                    let ri = i.to_u32()
+                    let show_window = r.kind == "same_sender" || r.kind == "waiting_on"
+                    v.div { v =>
+                        v.key("rule:${r.id}")
+                        v.class(if r.enabled { "rule-card" } else { "rule-card is-paused" })
+                        v.div { v =>
+                            v.class("rule-card-top")
+                            v.div { v =>
+                                v.class("rule-card-info")
+                                v.div { v =>
+                                    v.class("rule-card-title-row")
+                                    v.span { v => v.class("rule-card-name"); v.text(r.name) }
+                                    v.span { v => v.class("rule-kind-tag"); v.text(rule_kind_label(r.kind)) }
+                                }
+                                if !r.description.is_empty() {
+                                    v.p { v => v.class("rule-card-desc"); v.text(r.description) }
+                                }
+                            }
+                            v.label { v =>
+                                v.class("rule-check-line")
+                                v.title_attr("Enable or pause this stack rule")
+                                v.input { v => v.type_attr("checkbox"); v.checked_prop(r.enabled); v.on_change(.RuleToggle(ri)) }
+                                v.span { v => v.text(if r.enabled { "Active" } else { "Paused" }) }
+                            }
+                        }
+                        v.div { v =>
+                            v.class("rule-controls")
+                            v.label { v =>
+                                v.class("rule-inline-field")
+                                v.span { v => v.text("Name") }
+                                v.input { v => v.type_attr("text"); v.value_prop(r.name); v.on_change(.RuleNameChange(ri)) }
+                            }
+                            if show_window {
+                                v.label { v =>
+                                    v.class("rule-inline-field")
+                                    v.span { v => v.text(if r.kind == "same_sender" { "Within days" } else { "Nudge after days" }) }
+                                    v.input { v => v.type_attr("number"); v.attr("min", "0"); v.attr("max", "60"); v.value_prop("${r.window_days}"); v.on_change(.RuleWindowChange(ri)) }
+                                }
+                            }
+                            v.label { v =>
+                                v.class("rule-inline-field")
+                                v.span { v => v.text("Min threads") }
+                                v.input { v => v.type_attr("number"); v.attr("min", "1"); v.attr("max", "20"); v.value_prop("${r.min_count}"); v.on_change(.RuleMinChange(ri)) }
+                            }
+                            if r.kind == "custom" {
+                                v.label { v =>
+                                    v.class("rule-inline-field")
+                                    v.span { v => v.text("Sender") }
+                                    v.input { v => v.type_attr("text"); v.placeholder("domain or email"); v.value_prop(r.match_sender); v.on_change(.RuleSenderChange(ri)) }
+                                }
+                                v.label { v =>
+                                    v.class("rule-inline-field")
+                                    v.span { v => v.text("Subject") }
+                                    v.input { v => v.type_attr("text"); v.placeholder("keyword"); v.value_prop(r.match_subject); v.on_change(.RuleSubjectChange(ri)) }
+                                }
+                            }
+                            if !r.builtin {
+                                v.button { v => v.type_attr("button"); v.class("rule-delete-btn"); v.on_click(.RuleDelete(ri)); v.text("Remove") }
+                            }
+                        }
+                    }
+                }
+            }
+            v.form { v =>
+                v.class("custom-rule-form")
+                v.hidden(!s.custom_rule_open)
+                v.on_submit(.CustomRuleSubmit)
+                v.div { v => v.class("custom-rule-heading"); v.text("New custom stack rule") }
+                v.div { v =>
+                    v.class("rule-fields-grid")
+                    v.label { v =>
+                        v.class("stack-field"); v.span { v => v.class("field-label"); v.text("Stack name") }
+                        v.input { v => v.type_attr("text"); v.placeholder("e.g. Receipts or Studio Notes"); v.required(true); v.value_prop(s.custom_rule_name); v.on_input(.CustomRuleNameInput) }
+                    }
+                    v.label { v =>
+                        v.class("stack-field"); v.span { v => v.class("field-label"); v.text("Sender contains") }
+                        v.input { v => v.type_attr("text"); v.placeholder("e.g. apple.com or @atelier.dev"); v.value_prop(s.custom_rule_sender); v.on_input(.CustomRuleSenderInput) }
+                    }
+                    v.label { v =>
+                        v.class("stack-field"); v.span { v => v.class("field-label"); v.text("Subject or text contains") }
+                        v.input { v => v.type_attr("text"); v.placeholder("e.g. invoice, receipt, flight"); v.value_prop(s.custom_rule_subject); v.on_input(.CustomRuleSubjectInput) }
+                    }
+                    v.label { v =>
+                        v.class("stack-field"); v.span { v => v.class("field-label"); v.text("Minimum threads") }
+                        v.input { v => v.type_attr("number"); v.attr("min", "1"); v.attr("max", "20"); v.value_prop(s.custom_rule_min); v.on_input(.CustomRuleMinInput) }
+                    }
+                }
+                v.label { v =>
+                    v.class("rule-check-line")
+                    v.input { v => v.type_attr("checkbox"); v.checked_prop(s.custom_rule_unsub); v.on_change(.CustomRuleUnsubToggle) }
+                    v.span { v => v.text("Only match emails with an unsubscribe link") }
+                }
+                v.div { v =>
+                    v.class("modal-footer")
+                    v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.CancelCustomRuleForm); v.text("Cancel") }
+                    v.button { v => v.type_attr("submit"); v.class("btn-primary"); v.text("Create stack rule") }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("rules-footer")
+            v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.ResetRules); v.text("Restore defaults") }
+            v.button { v => v.type_attr("button"); v.class("btn-primary"); v.on_click(.OpenCustomRuleForm); v.text("New custom rule") }
+        }
+    }
+
+    // 7. Keyboard Shortcuts
+    draw_dialog_shell(DialogMeta { id: "dialog-shortcuts", cls: "modal modal-md", closedby: "any", label_id: "shortcuts-title" }, mut v) { v =>
+        v.div { v =>
+            v.class("modal-header")
+            v.h1 { v => v.id("shortcuts-title"); v.text("Keyboard shortcuts") }
+            v.button { v => v.type_attr("button"); v.class("icon-btn"); v.aria_label("Close"); v.on_click(.CloseModal); icon_close("16", mut v) }
+        }
+        v.div { v =>
+            v.class("shortcuts-grid")
+            v.div { v =>
+                v.class("shortcut-col")
+                v.h2 { v => v.text("Gmail triage") }
+                shortcut_row("Archive / Mark done", ["E"], mut v)
+                shortcut_row("Done & advance next / prev", ["]", "["], mut v)
+                shortcut_row("Snooze", ["B", "H"], mut v)
+                shortcut_row("Pin / Star", ["S", "P"], mut v)
+                shortcut_row("Mark read / unread", ["⇧I", "⇧U"], mut v)
+                shortcut_row("Move to Waiting on", ["W"], mut v)
+                shortcut_row("Undo", ["Z"], mut v)
+            }
+            v.div { v =>
+                v.class("shortcut-col")
+                v.h2 { v => v.text("Navigate and write") }
+                shortcut_row("Next or previous", ["J", "K"], mut v)
+                shortcut_row("Open or back to list", ["O", "U"], mut v)
+                shortcut_row("Go to Inbox / Sent", ["G I", "G S"], mut v)
+                shortcut_row("Go to Snoozed / Done", ["G B", "G D"], mut v)
+                shortcut_row("Command palette", ["⌘K"], mut v)
+                shortcut_row("Compose / Reply", ["C", "R"], mut v)
+                shortcut_row("Send & done / Search", ["⌘⇧↵", "/"], mut v)
+            }
+        }
+    }
+
+    // 8. Install as PWA Guide
+    draw_dialog_shell(DialogMeta { id: "dialog-install", cls: "modal modal-md", closedby: "any", label_id: "install-title" }, mut v) { v =>
+        v.div { v =>
+            v.class("modal-header")
+            v.h1 { v => v.id("install-title"); v.text("Install Sift") }
+            v.button { v => v.type_attr("button"); v.class("icon-btn"); v.aria_label("Close"); v.on_click(.CloseModal); icon_close("16", mut v) }
+        }
+        v.div { v =>
+            v.class("install-modal-body")
+            let lead = if s.install_platform == "ios" {
+                "Add Sift to your Home Screen so it opens full-screen without browser bars."
+            } else if s.install_platform == "safari" {
+                "Install Sift as a standalone desktop web app on macOS."
+            } else if s.install_platform == "android" {
+                "Install Sift to your home screen for full-screen email and offline SQLite cache."
+            } else {
+                "Install Sift in its own window with offline SQLite cache."
+            }
+            v.p { v => v.class("onboarding-lead"); v.text(lead) }
+            v.ol { v =>
+                v.class("install-steps")
+                if s.install_platform == "ios" {
+                    v.li { v => v.text("Tap the Share button in Safari’s toolbar.") }
+                    v.li { v => v.text("Scroll down and tap Add to Home Screen.") }
+                    v.li { v => v.text("Tap Add — Sift will open like a native app.") }
+                } else if s.install_platform == "safari" {
+                    v.li { v => v.text("In Safari’s menu bar, choose File → Add to Dock…") }
+                    v.li { v => v.text("Confirm Add to pin Sift to your Dock in its own window.") }
+                } else if s.install_platform == "android" {
+                    v.li { v => v.text("Tap the browser menu (⋮) in the top corner.") }
+                    v.li { v => v.text("Tap Install app or Add to Home screen.") }
+                } else {
+                    v.li { v => v.text("Click the Install icon on the right edge of your browser’s address bar.") }
+                    v.li { v => v.text("Or open the browser menu (⋮) and choose Cast, save, and share → Install Sift.") }
+                }
+            }
+            v.div { v =>
+                v.class("modal-footer")
+                v.button { v => v.type_attr("button"); v.class("btn-ghost"); v.on_click(.DismissInstallBanner); v.text("Hide header button") }
+                v.button { v => v.type_attr("button"); v.class("btn-primary"); v.on_click(.CloseModal); v.text("Got it") }
+            }
+        }
+    }
+}
+
+priv fn shortcut_row(label: str, keys: [str], mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("shortcut-row")
+        v.span { v => v.text(label) }
+        if keys.len() == 1 {
+            v.kbd { v => v.text(keys[0]) }
+        } else {
+            v.span { v =>
+                for i in 0..keys.len() {
+                    if i > 0 { v.text(" ") }
+                    v.kbd { v => v.text(keys[i]) }
+                }
+            }
+        }
+    }
+}

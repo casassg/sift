@@ -1,0 +1,10 @@
+Package {
+    name: "sift_worker"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "sift", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi { symbols: ["sift_worker_*"] }
+}

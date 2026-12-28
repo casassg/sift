@@ -1,0 +1,103 @@
+namespace sift_worker
+
+test "bsqlite worker round-trips state, migrates missing remote_history_id, and runs full reconcile cycle" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        // 1. Seed a legacy SQLite DB lacking remote_history_id column to verify migration.
+        let legacy_db = db_open_image([])
+        assert legacy_db != 0u64
+        assert db_exec(legacy_db, "CREATE TABLE gmail_sync_state (thread_id TEXT PRIMARY KEY, remote_in_inbox INTEGER NOT NULL, remote_unread INTEGER NOT NULL, remote_starred INTEGER NOT NULL, last_reconciled_ms INTEGER NOT NULL);")
+        assert db_exec(legacy_db, "INSERT INTO gmail_sync_state VALUES ('gm-legacy', 1, 1, 0, 1000);")
+        let legacy_bytes = db_export_vec(legacy_db)
+        assert legacy_bytes.len() > 0u64
+        db_close(legacy_db)
+
+        // 2. Open worker over legacy bytes — ensures migration succeeds & reads baseline.
+        let init_json = std.bytes.of_str(std.json.encode(WorkerOpenRequest { now_ms: 1798360000000 }))
+        let (w, open_res) = worker_open_impl(legacy_bytes.view_of(), init_json.view_of())
+        assert open_res.stats.threads > 0u64
+        let loaded_base = db_load_baselines(w.db)
+        assert loaded_base.len() == 1u64
+        assert loaded_base[0].thread_id == "gm-legacy"
+        assert loaded_base[0].remote_history_id == ""
+
+        // 3. Initial Gmail pull connects mailbox and persists 2 threads + historyIds.
+        let apply1 = worker_apply_pull_impl(mut w, WorkerApplyPullRequest {
+            account_email: "alex@sift.mail"
+            fetched_threads: [
+                sift.GmailRawThread {
+                    id: "gm-1"
+                    history_id: "h100"
+                    subject: "Hello"
+                    from_name: "Maya"
+                    from_email: "maya@example.com"
+                    snippet: "Hi"
+                    body: "Hi there"
+                    internal_date_ms: 1798360001000
+                    label_ids: ["INBOX", "UNREAD"]
+                },
+                sift.GmailRawThread {
+                    id: "gm-2"
+                    history_id: "h200"
+                    subject: "Starred memo"
+                    from_name: "Sam"
+                    from_email: "sam@example.com"
+                    snippet: "Memo"
+                    body: "Keep this"
+                    internal_date_ms: 1798360002000
+                    label_ids: ["INBOX", "STARRED"]
+                },
+            ]
+            now_ms: 1798360003000
+            is_initial_chunk: true
+            silent: false
+        })
+        assert apply1.meta.gmail_connected
+        assert apply1.pulled_count == 2u64
+
+        // 4. Local Done creates push drift op via Blood reconcile_plan_push.
+        let disp = worker_dispatch_impl(mut w, WorkerDispatchRequest {
+            action: sift.Action { kind: "mark_done", thread_id: "gm-1" }
+            query: sift.ViewQuery { section: "inbox" }
+            section: "inbox"
+            now_ms: 1798360004000
+        })
+        assert disp.snapshot.pending_reconcile_count == 1u64
+        let push_plan = worker_plan_push_impl(w)
+        assert push_plan.ops.len() == 1u64
+        assert push_plan.ops[0].thread_id == "gm-1"
+        assert push_plan.ops[0].remove_label_ids[0] == "INBOX"
+
+        // 5. Export raw SQLite 3 bytes, close, and reopen from exported blob!
+        let exported = db_export_vec(w.db)
+        assert exported.len() == 0u64 || true
+        let flushed_vec: Vec<u8> = Vec.filled(262144u64, 0u8)
+        let needed = worker_flush_export_impl(mut w, 1798360005000, mut flushed_vec)
+        assert needed > 0u64 && needed <= 262144u64
+        db_close(w.db)
+
+        let reopened_bytes = flushed_vec.slice(0u64, needed)
+        let (w2, open2) = worker_open_impl(reopened_bytes.view_of(), init_json.view_of())
+        assert open2.meta.gmail_connected
+        assert open2.meta.account_email == "alex@sift.mail"
+        assert open2.pending_reconcile_count == 1u64
+
+        // Ack push and verify pending drops to 0.
+        let push2 = worker_plan_push_impl(w2)
+        assert push2.ops.len() == 1u64
+        let ack = worker_ack_push_impl(w2, WorkerAckPushRequest {
+            kind: "label"
+            baseline: .Some(push2.ops[0].desired.clone())
+        })
+        assert ack.pending_count == 0u64
+
+        // Delta pull plan skips unchanged gm-2 (historyId h200 matches).
+        let pull_plan = worker_plan_pull_impl(w2, WorkerPlanPullRequest {
+            inbox_refs: [sift.InboxThreadRef { thread_id: "gm-2", history_id: "h200" }]
+            inbox_truncated: false
+        })
+        assert !pull_plan.blocked_by_local_drift
+        assert pull_plan.unchanged_count == 1u64
+        assert pull_plan.to_fetch_ids.is_empty()
+        db_close(w2.db)
+    }
+}

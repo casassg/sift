@@ -168,7 +168,7 @@ pub fn gmail_to_thread(raw: GmailRawThread) -> Thread {
         snippet: raw.snippet.clone()
         bundle: "primary"
         status: status
-        pinned: is_starred
+        pinned: is_starred && is_inbox
         unread: is_unread
         starred: is_starred
         has_attachment: false

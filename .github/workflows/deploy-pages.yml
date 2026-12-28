@@ -44,11 +44,12 @@ jobs:
           blood check
           blood lint
 
-      - name: Compile Blood engine to WebAssembly
+      - name: Compile Blood worker and UI to WebAssembly
         working-directory: engine
         run: |
-          blood build sift --release --target wasm32-unknown-unknown --emit cdylib -o ../web/sift_engine.wasm
-          ls -lh ../web/sift_engine.wasm
+          blood build sift_worker --opt z --target wasm32-unknown-unknown --emit cdylib -o ../web/sift_worker.wasm
+          blood build sift_ui.root --opt z --target wasm32-unknown-unknown --emit cdylib -o ../web/sift_ui.wasm
+          ls -lh ../web/*.wasm
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5

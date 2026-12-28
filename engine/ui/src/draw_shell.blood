@@ -1,0 +1,411 @@
+namespace sift_ui
+
+// Main shell: sidebar, topbar, mobile search, horizon line, panes, bottom nav, toast, host port.
+
+priv fn draw_nav_item(s: State, sec: Section, id: str, label: str, count: u64, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.type_attr("button")
+        v.id(id)
+        v.class(if s.section == sec { "nav-item is-active" } else { "nav-item" })
+        v.on_click(.SetSection(sec))
+        v.span { v =>
+            v.class("nav-icon")
+            v.aria_hidden()
+            match sec {
+                .Inbox => icon_inbox("16", mut v),
+                .Pinned => icon_pin("16", mut v),
+                .Snoozed => icon_clock("16", mut v),
+                .Done => icon_check("16", "1.85", mut v),
+                .Sent => icon_sent("16", mut v),
+            }
+        }
+        v.span { v => v.class("nav-label"); v.text(label) }
+        v.span { v =>
+            v.class("nav-count")
+            if count > 0 { v.text("$count") }
+        }
+    }
+}
+
+priv fn draw_mob_nav_btn(s: State, sec: Section, label: str, mut v: web.View<Msg>) {
+    let active = !s.mobile_search_open && s.section == sec
+    v.button { v =>
+        v.type_attr("button")
+        v.class(if active { "mob-nav-btn is-active" } else { "mob-nav-btn" })
+        v.on_click(.SetSection(sec))
+        match sec {
+            .Inbox => icon_inbox("19", mut v),
+            .Snoozed => icon_clock("19", mut v),
+            .Done => icon_check("19", "1.85", mut v),
+            _ => icon_inbox("19", mut v),
+        }
+        v.span { v => v.text(label) }
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    // Hidden persistent port bridging Blood UI -> Worker + GmailReconciler + theme/PWA hooks.
+    v.div { v =>
+        v.key("sift-host-port")
+        v.id("sift-host-port")
+        v.hidden(true)
+        v.hook("sift-host")
+    }
+
+    v.div { v =>
+        v.class("app-shell")
+        v.id("app-shell")
+
+        // Quiet navigation rail
+        v.aside { v =>
+            v.class("sidebar")
+            v.id("sidebar")
+            v.aria_label("Mailbox navigation")
+
+            v.div { v =>
+                v.class("sidebar-top")
+                v.a("#inbox") { v =>
+                    v.class("brand")
+                    v.id("brand-home")
+                    v.on_click(.SetSection(.Inbox))
+                    v.span { v =>
+                        v.class("brand-mark")
+                        v.aria_hidden()
+                        icon_brand_check("14", "2.5", mut v)
+                    }
+                    v.span { v => v.class("brand-name"); v.text("Sift") }
+                }
+            }
+
+            v.div { v =>
+                v.class("sidebar-compose-wrap")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-compose")
+                    v.id("btn-compose")
+                    v.on_click(.OpenCompose)
+                    icon_compose("15", mut v)
+                    v.span { v => v.text("New message") }
+                    v.kbd { v => v.class("desktop-only"); v.text("C") }
+                }
+            }
+
+            v.nav { v =>
+                v.class("nav-group")
+                v.aria_label("Views")
+                draw_nav_item(s, .Inbox, "nav-inbox", "Inbox", s.counts.inbox, mut v)
+                draw_nav_item(s, .Pinned, "nav-pinned", "Pinned", s.counts.pinned, mut v)
+                draw_nav_item(s, .Snoozed, "nav-snoozed", "Snoozed", s.counts.snoozed, mut v)
+                draw_nav_item(s, .Done, "nav-done", "Done", s.counts.done, mut v)
+                draw_nav_item(s, .Sent, "nav-sent", "Sent", s.counts.sent, mut v)
+            }
+
+            v.div { v => v.class("sidebar-divider") }
+
+            v.button { v =>
+                v.type_attr("button")
+                v.class("nav-item")
+                v.id("btn-stack-rules")
+                v.on_click(.OpenRules)
+                v.span { v =>
+                    v.class("nav-icon")
+                    v.aria_hidden()
+                    icon_layers("16", mut v)
+                }
+                v.span { v => v.class("nav-label"); v.text("Stack rules") }
+                v.span { v =>
+                    v.class("nav-count")
+                    if s.counts.active_rules > 0 { v.text("${s.counts.active_rules}") }
+                }
+            }
+
+            v.div { v =>
+                v.class("sidebar-footer")
+                let stale = s.gmail_connected && (s.pending_reconcile_count > 0 || !s.gmail_live_session)
+                let live = s.gmail_connected && !stale
+                let dot_cls = if stale {
+                    "account-dot is-stale"
+                } else if live {
+                    "account-dot is-live"
+                } else {
+                    "account-dot"
+                }
+                let status_txt = if !s.gmail_connected {
+                    "Connect Gmail"
+                } else {
+                    let email = if s.account_email.is_empty() { "Gmail" } else { s.account_email.clone() }
+                    if s.pending_reconcile_count > 0 {
+                        "$email · ${s.pending_reconcile_count} pending"
+                    } else if !s.gmail_live_session {
+                        "$email · Reconnect"
+                    } else {
+                        email
+                    }
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("account-btn")
+                    v.id("btn-gmail-connect")
+                    v.on_click(.OpenSettings)
+                    v.span { v => v.class(dot_cls); v.id("gmail-dot"); v.aria_hidden() }
+                    v.span { v => v.class("account-text"); v.id("gmail-status-text"); v.text(status_txt) }
+                }
+                v.div { v =>
+                    v.class("sidebar-utilities")
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("icon-btn")
+                        v.id("btn-theme-toggle")
+                        v.title_attr("Switch appearance")
+                        v.on_click(.ToggleTheme)
+                        v.span { v => v.class("theme-icon-to-dark"); v.aria_hidden(); icon_moon(mut v) }
+                        v.span { v => v.class("theme-icon-to-light"); v.aria_hidden(); icon_sun(mut v) }
+                        v.span { v => v.class("sr-only"); v.text("Switch appearance") }
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("icon-btn")
+                        v.id("btn-shortcuts")
+                        v.title_attr("Keyboard shortcuts")
+                        v.on_click(.OpenShortcuts)
+                        icon_keyboard(mut v)
+                        v.span { v => v.class("sr-only"); v.text("Keyboard shortcuts") }
+                    }
+                }
+            }
+        }
+
+        // Main workspace
+        v.div { v =>
+            v.class("workspace")
+
+            v.header { v =>
+                v.class("topbar")
+                v.div { v =>
+                    v.class("topbar-left")
+                    v.h1 { v => v.class("view-title"); v.id("view-title"); v.text(s.section.title()) }
+                    let pace_text = if s.section == .Inbox && s.ready {
+                        if s.counts.inbox == 0 {
+                            if s.cleared_today > 0 { "${s.cleared_today} cleared today" } else { "All clear" }
+                        } else {
+                            let raw_mins = (s.total_inbox_read_secs + 30) / 60
+                            let mins = if raw_mins == 0 { 1 } else { raw_mins }
+                            "About $mins min to clear"
+                        }
+                    } else {
+                        ""
+                    }
+                    v.span { v => v.class("reading-pace desktop-only"); v.id("reading-pace"); v.text(pace_text) }
+                }
+
+                v.div { v =>
+                    v.class("topbar-right")
+                    v.div { v =>
+                        v.class("search-field desktop-only")
+                        v.span { v => v.class("search-icon"); v.aria_hidden(); icon_search("14", mut v) }
+                        v.input { v =>
+                            v.type_attr("search")
+                            v.id("search-input")
+                            v.placeholder("Search mail")
+                            v.attr("autocomplete", "off")
+                            v.aria_label("Search mailbox")
+                            v.value_prop(s.search)
+                            v.on_input(.SearchInput)
+                        }
+                        v.kbd { v => v.class("search-kbd"); v.text("/") }
+                    }
+
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("pin-filter-btn desktop-only")
+                        v.id("btn-pinned-filter")
+                        v.hidden(s.section != .Inbox)
+                        v.aria("pressed", if s.pinned_only { "true" } else { "false" })
+                        v.title_attr("Show pinned only")
+                        v.on_click(.TogglePinFilter)
+                        icon_pin("14", mut v)
+                        v.span { v => v.text("Pinned") }
+                    }
+
+                    let show_sync_pill = s.gmail_connected && (s.pending_reconcile_count > 0 || !s.gmail_live_session)
+                    let pill_label = if s.sync_pill_busy {
+                        "Syncing…"
+                    } else if s.pending_reconcile_count > 0 {
+                        "Sync Gmail (${s.pending_reconcile_count})"
+                    } else {
+                        "Reconnect Gmail"
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("sync-pill-btn")
+                        v.id("btn-gmail-sync-pill")
+                        v.hidden(!show_sync_pill)
+                        v.disabled(s.sync_pill_busy)
+                        v.title_attr("Sync pending changes to Gmail")
+                        v.on_click(.SyncPillClick)
+                        v.span { v => v.class("sync-pill-dot"); v.aria_hidden() }
+                        v.span { v => v.id("gmail-sync-pill-label"); v.text(pill_label) }
+                    }
+
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("install-pwa-btn")
+                        v.id("btn-install-pwa")
+                        v.hidden(s.pwa_installed || s.pwa_dismissed)
+                        v.title_attr("Install Sift as an app")
+                        v.on_click(.TriggerInstallPwa)
+                        icon_install(mut v)
+                        v.span { v => v.text("Install app") }
+                    }
+
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("icon-btn mobile-only")
+                        v.id("btn-mobile-rules")
+                        v.aria_label("Stack rules")
+                        v.on_click(.OpenRules)
+                        icon_layers("17", mut v)
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("icon-btn mobile-only")
+                        v.id("btn-mobile-prefs")
+                        v.aria_label("Settings and Gmail")
+                        v.on_click(.OpenSettings)
+                        icon_settings(mut v)
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("cmd-trigger desktop-only")
+                        v.id("btn-cmd-palette")
+                        v.title_attr("Command palette")
+                        v.on_click(.OpenCmd)
+                        v.span { v => v.text("Command") }
+                        v.kbd { v => v.text("⌘K") }
+                    }
+                }
+            }
+
+            // Mobile search bar
+            v.div { v =>
+                v.class("mobile-search-bar")
+                v.id("mobile-search-bar")
+                v.hidden(!s.mobile_search_open)
+                v.input { v =>
+                    v.type_attr("search")
+                    v.id("mobile-search-input")
+                    v.placeholder("Search mail")
+                    v.attr("autocomplete", "off")
+                    v.aria_label("Search mailbox")
+                    v.value_prop(s.search)
+                    v.on_input(.SearchInput)
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("mobile-search-cancel")
+                    v.id("btn-mobile-search-close")
+                    v.on_click(.CloseMobileSearch)
+                    v.text("Cancel")
+                }
+            }
+
+            // Quiet Horizon progress line
+            let total_pace = s.cleared_today + s.counts.inbox
+            let pct = if total_pace > 0 { (s.cleared_today * 100) / total_pace } else { 100 }
+            v.div { v =>
+                v.class("horizon-track")
+                v.aria_hidden()
+                v.div { v =>
+                    v.class("horizon-fill")
+                    v.id("horizon-fill")
+                    v.style_attr("width: $pct%")
+                }
+            }
+
+            // Stream + Reader split pane
+            let has_reader = s.open_thread is .Some(_)
+            v.div { v =>
+                v.class(if has_reader { "panes has-reader" } else { "panes" })
+                v.id("panes")
+                draw_stream_pane(s, mut v)
+                draw_reader_pane(s, mut v)
+            }
+        }
+
+        // Mobile floating compose pill
+        v.button { v =>
+            v.type_attr("button")
+            v.class("mobile-fab mobile-only")
+            v.id("mob-compose-btn")
+            v.aria_label("New message")
+            v.on_click(.OpenCompose)
+            icon_compose("17", mut v)
+            v.span { v => v.text("Compose") }
+        }
+
+        // 4-tab mobile bottom nav
+        v.nav { v =>
+            v.class("mobile-bottom-nav mobile-only")
+            v.aria_label("Primary navigation")
+            draw_mob_nav_btn(s, .Inbox, "Inbox", mut v)
+            v.button { v =>
+                v.type_attr("button")
+                v.class(if s.mobile_search_open { "mob-nav-btn is-active" } else { "mob-nav-btn" })
+                v.id("mob-nav-search")
+                v.aria("expanded", if s.mobile_search_open { "true" } else { "false" })
+                v.on_click(if s.mobile_search_open { .CloseMobileSearch } else { .OpenMobileSearch })
+                icon_search("19", mut v)
+                v.span { v => v.text("Search") }
+            }
+            draw_mob_nav_btn(s, .Snoozed, "Snoozed", mut v)
+            draw_mob_nav_btn(s, .Done, "Done", mut v)
+        }
+    }
+
+    // Toast & 5s undo-send bar
+    v.div { v =>
+        v.class("toast-host")
+        v.aria("live", "polite")
+        v.aria("atomic", "true")
+        v.div { v =>
+            v.class("toast")
+            v.id("toast")
+            v.hidden(!s.toast_visible)
+            v.span { v => v.id("toast-message"); v.text(s.toast_msg) }
+            v.div { v =>
+                v.class("toast-actions")
+                let sending = s.pending_send_kind != .None
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("toast-action-btn")
+                    v.id("toast-send-now-btn")
+                    v.hidden(!sending)
+                    v.on_click(.ToastSendNow)
+                    v.text("Send now")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("toast-action-btn is-accent")
+                    v.id("toast-undo-btn")
+                    v.hidden(!(sending || s.toast_can_undo))
+                    v.on_click(.ToastUndo)
+                    v.text("Undo")
+                }
+            }
+            v.div { v =>
+                v.class(if s.pending_send_kind != .None { "toast-progress is-running" } else { "toast-progress" })
+                v.id("toast-progress")
+                v.hidden(s.pending_send_kind == .None)
+            }
+        }
+    }
+
+    v.p { v =>
+        v.role("status")
+        v.id("swipe-status")
+        v.class("sr-only")
+    }
+
+    // Permanently mounted modals (opened/closed via `modal` hook port)
+    draw_all_modals(s, mut v)
+}

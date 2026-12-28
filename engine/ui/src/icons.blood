@@ -1,0 +1,146 @@
+namespace sift_ui
+
+// Crisp inline SVG icons drawn directly through `blood-web` View builders.
+
+priv fn svg_icon(w: str, h: str, stroke_w: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    let _ = v.open_svg("svg")
+    v.attr("viewBox", "0 0 24 24")
+    v.attr("width", w)
+    v.attr("height", h)
+    v.attr("fill", "none")
+    v.attr("stroke", "currentColor")
+    v.attr("stroke-width", stroke_w)
+    v.attr("stroke-linecap", "round")
+    v.attr("stroke-linejoin", "round")
+    v.aria_hidden()
+    body(mut v)
+    v.close()
+}
+
+pub fn icon_check(w: str, sw: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, sw, mut v) { v => v.svg_path("M20 6L9 17l-5-5") }
+}
+
+pub fn icon_brand_check(w: str, sw: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, sw, mut v) { v => v.svg_path("M5 12.5l4.5 4.5L19 7") }
+}
+
+pub fn icon_clock(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.85", mut v) { v =>
+        v.svg_circle { v => v.attr("cx", "12"); v.attr("cy", "12"); v.attr("r", "9") }
+        v.svg_polyline { v => v.attr("points", "12 7 12 12 15.5 14") }
+    }
+}
+
+pub fn icon_pin(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.9", mut v) { v =>
+        v.svg_path("M12 17v5")
+        v.svg_path("M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z")
+    }
+}
+
+pub fn icon_inbox(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.8", mut v) { v =>
+        v.svg_polyline { v => v.attr("points", "22 12 16 12 14 15 10 15 8 12 2 12") }
+        v.svg_path("M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z")
+    }
+}
+
+pub fn icon_sent(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.75", mut v) { v =>
+        v.svg_line { v => v.attr("x1", "22"); v.attr("y1", "2"); v.attr("x2", "11"); v.attr("y2", "13") }
+        v.svg_polygon { v => v.attr("points", "22 2 15 22 11 13 2 9 22 2") }
+    }
+}
+
+pub fn icon_layers(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.75", mut v) { v =>
+        v.svg_polygon { v => v.attr("points", "12 2 2 7 12 12 22 7 12 2") }
+        v.svg_polyline { v => v.attr("points", "2 17 12 22 22 17") }
+        v.svg_polyline { v => v.attr("points", "2 12 12 17 22 12") }
+    }
+}
+
+pub fn icon_compose(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.9", mut v) { v =>
+        v.svg_path("M12 20h9")
+        v.svg_path("M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z")
+    }
+}
+
+pub fn icon_search(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.9", mut v) { v =>
+        v.svg_circle { v => v.attr("cx", "11"); v.attr("cy", "11"); v.attr("r", "8") }
+        v.svg_line { v => v.attr("x1", "21"); v.attr("y1", "21"); v.attr("x2", "16.65"); v.attr("y2", "16.65") }
+    }
+}
+
+pub fn icon_waiting(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.9", mut v) { v =>
+        v.svg_path("M5 22h14")
+        v.svg_path("M5 2h14")
+        v.svg_path("M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22")
+        v.svg_path("M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2")
+    }
+}
+
+pub fn icon_chevron_right(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "2", mut v) { v => v.svg_polyline { v => v.attr("points", "9 18 15 12 9 6") } }
+}
+
+pub fn icon_chevron_left(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.9", mut v) { v => v.svg_polyline { v => v.attr("points", "15 18 9 12 15 6") } }
+}
+
+pub fn icon_arrow_left(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.85", mut v) { v =>
+        v.svg_line { v => v.attr("x1", "19"); v.attr("y1", "12"); v.attr("x2", "5"); v.attr("y2", "12") }
+        v.svg_polyline { v => v.attr("points", "12 19 5 12 12 5") }
+    }
+}
+
+pub fn icon_close(w: str, mut v: web.View<Msg>) {
+    svg_icon(w, w, "1.9", mut v) { v => v.svg_path("M18 6L6 18M6 6l12 12") }
+}
+
+pub fn icon_moon(mut v: web.View<Msg>) {
+    svg_icon("15", "15", "1.8", mut v) { v =>
+        v.svg_path("M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z")
+    }
+}
+
+pub fn icon_sun(mut v: web.View<Msg>) {
+    svg_icon("15", "15", "1.8", mut v) { v =>
+        v.svg_circle { v => v.attr("cx", "12"); v.attr("cy", "12"); v.attr("r", "5") }
+        v.svg_line { v => v.attr("x1", "12"); v.attr("y1", "1"); v.attr("x2", "12"); v.attr("y2", "3") }
+        v.svg_line { v => v.attr("x1", "12"); v.attr("y1", "21"); v.attr("x2", "12"); v.attr("y2", "23") }
+        v.svg_line { v => v.attr("x1", "4.22"); v.attr("y1", "4.22"); v.attr("x2", "5.64"); v.attr("y2", "5.64") }
+        v.svg_line { v => v.attr("x1", "18.36"); v.attr("y1", "18.36"); v.attr("x2", "19.78"); v.attr("y2", "19.78") }
+        v.svg_line { v => v.attr("x1", "1"); v.attr("y1", "12"); v.attr("x2", "3"); v.attr("y2", "12") }
+        v.svg_line { v => v.attr("x1", "21"); v.attr("y1", "12"); v.attr("x2", "23"); v.attr("y2", "12") }
+        v.svg_line { v => v.attr("x1", "4.22"); v.attr("y1", "19.78"); v.attr("x2", "5.64"); v.attr("y2", "18.36") }
+        v.svg_line { v => v.attr("x1", "18.36"); v.attr("y1", "5.64"); v.attr("x2", "19.78"); v.attr("y2", "4.22") }
+    }
+}
+
+pub fn icon_keyboard(mut v: web.View<Msg>) {
+    svg_icon("15", "15", "1.8", mut v) { v =>
+        v.svg_rect { v => v.attr("x", "2"); v.attr("y", "5"); v.attr("width", "20"); v.attr("height", "14"); v.attr("rx", "2") }
+        v.svg_path("M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8")
+    }
+}
+
+pub fn icon_settings(mut v: web.View<Msg>) {
+    svg_icon("17", "17", "1.8", mut v) { v =>
+        v.svg_circle { v => v.attr("cx", "12"); v.attr("cy", "12"); v.attr("r", "3") }
+        v.svg_path("M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z")
+    }
+}
+
+pub fn icon_install(mut v: web.View<Msg>) {
+    svg_icon("14", "14", "2", mut v) { v =>
+        v.svg_path("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4")
+        v.svg_polyline { v => v.attr("points", "7 10 12 15 17 10") }
+        v.svg_line { v => v.attr("x1", "12"); v.attr("y1", "15"); v.attr("x2", "12"); v.attr("y2", "3") }
+    }
+}

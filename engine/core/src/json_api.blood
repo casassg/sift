@@ -2,8 +2,8 @@ namespace sift
 
 /// Copy a UTF-8 string into a caller-provided WebAssembly output slice.
 /// Returns the exact UTF-8 byte length required:
-/// - If `ret <= out.len()`, `out[0..ret]` holds the complete JSON payload.
-/// - If `ret > out.len()`, nothing was truncated; the JS host allocates a buffer of size `ret` and retries.
+/// - If `ret <= out.len()`, `out[0..ret]` holds the complete payload.
+/// - If `ret > out.len()`, nothing was truncated; the host allocates `ret` and retries.
 pub fn write_out_str(text: str, mut out: [u8]) -> u32 {
     let needed = text.len()
     if needed <= out.len() {
@@ -51,28 +51,4 @@ pub fn commands_json(state_bytes: [u8], query_bytes: [u8]) -> str {
     let query = std.json.decode_bytes<CommandQuery>(query_bytes) ?? CommandQuery {}
     let cmds = search_commands(state, query)
     std.json.encode(cmds)
-}
-
-/// WASM export: write the curated initial demo AppState JSON into `out`.
-@export("sift_demo_state")
-pub fn wasm_demo_state(mut out: [u8]) -> u32 {
-    write_out_str(encode_demo_state(), mut out)
-}
-
-/// WASM export: apply an Action JSON to an AppState JSON and write DispatchResult JSON into `out`.
-@export("sift_dispatch")
-pub fn wasm_dispatch(state_bytes: [u8], action_bytes: [u8], mut out: [u8]) -> u32 {
-    write_out_str(dispatch_json(state_bytes, action_bytes), mut out)
-}
-
-/// WASM export: compute a ViewSnapshot JSON for the given AppState + ViewQuery JSON.
-@export("sift_query")
-pub fn wasm_query(state_bytes: [u8], query_bytes: [u8], mut out: [u8]) -> u32 {
-    write_out_str(query_json(state_bytes, query_bytes), mut out)
-}
-
-/// WASM export: rank Cmd+K command palette items for AppState + CommandQuery JSON.
-@export("sift_commands")
-pub fn wasm_commands(state_bytes: [u8], query_bytes: [u8], mut out: [u8]) -> u32 {
-    write_out_str(commands_json(state_bytes, query_bytes), mut out)
 }

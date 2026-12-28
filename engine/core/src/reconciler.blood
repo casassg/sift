@@ -1,0 +1,574 @@
+namespace sift
+
+/// Persisted remote baseline per Gmail thread (`gmail_sync_state` table in `bsqlite`).
+@derive(std.Json, Eq, Show)
+pub struct SyncBaseline {
+    pub thread_id: str
+    pub remote_in_inbox: bool = false
+    pub remote_unread: bool = false
+    pub remote_starred: bool = false
+    pub remote_history_id: str = ""
+    pub last_reconciled_ms: i64 = 0
+}
+
+/// Lightweight `{ id, historyId }` ref returned by paginated Gmail `threads.list`.
+@derive(std.Json, Eq, Show)
+pub struct InboxThreadRef {
+    pub thread_id: str
+    pub history_id: str = ""
+}
+
+/// Exact Gmail `threads.modify` operation computed by Blood.
+@derive(std.Json, Eq, Show)
+pub struct LabelDriftOp {
+    pub thread_id: str
+    pub add_label_ids: Vec<str> = []
+    pub remove_label_ids: Vec<str> = []
+    pub desired: SyncBaseline
+}
+
+/// Outbound reply or compose message persisted in `bsqlite` `pending_sends`.
+@derive(std.Json, Eq, Show)
+pub struct PendingSend {
+    pub id: str
+    pub to_email: str
+    pub subject: str = ""
+    pub body: str
+    pub thread_id: str = ""
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcileBootstrapRequest {
+    pub inbox_refs: Vec<InboxThreadRef> = []
+    pub baselines: Vec<SyncBaseline> = []
+    pub now_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcilePushPlanRequest {
+    pub baselines: Vec<SyncBaseline> = []
+    pub pending_send_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcilePushPlan {
+    pub ops: Vec<LabelDriftOp> = []
+    pub pending_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcilePullPlanRequest {
+    pub inbox_refs: Vec<InboxThreadRef> = []
+    pub baselines: Vec<SyncBaseline> = []
+    pub inbox_truncated: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcilePullPlan {
+    pub blocked_by_local_drift: bool = false
+    pub to_fetch_ids: Vec<str> = []
+    pub external_missing_ids: Vec<str> = []
+    pub unchanged_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcilePullApplyRequest {
+    pub account_email: str = ""
+    pub known_senders: Vec<str> = []
+    pub fetched_threads: Vec<GmailRawThread> = []
+    pub deleted_ids: Vec<str> = []
+    pub baselines: Vec<SyncBaseline> = []
+    pub now_ms: i64 = 0
+    pub is_initial_chunk: bool = false
+    pub silent: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReconcilePullApplyResult {
+    pub state: AppState
+    pub baseline_updates: Vec<SyncBaseline> = []
+    pub changed: bool = false
+    pub pulled_count: u64 = 0
+    pub new_inbox_count: u64 = 0
+    pub snoozed_preserved: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SnoozePresetResult {
+    pub label: str
+    pub snooze_until_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComposeStatsResult {
+    pub words: u64 = 0
+    pub label: str = ""
+}
+
+priv fn is_gmail_id(id: str) -> bool {
+    id.starts_with("gm-")
+}
+
+/// Seed missing `gmail_sync_state` rows from live Gmail inbox refs so threads
+/// already marked Done in Sift before upgrade immediately converge by archiving in Gmail.
+pub fn reconcile_bootstrap_baselines(state: AppState, req: ReconcileBootstrapRequest) -> Vec<SyncBaseline> {
+    let existing_ids: Set<str> = Set.new<str>()
+    for b in req.baselines {
+        existing_ids.insert(b.thread_id.clone())
+    }
+    let inbox_set: Set<str> = Set.new<str>()
+    for r in req.inbox_refs {
+        inbox_set.insert(r.thread_id.clone())
+    }
+    let seeded: Vec<SyncBaseline> = []
+    for t in state.threads {
+        if !is_gmail_id(t.id) || existing_ids.contains(t.id) { continue }
+        let in_inbox = inbox_set.contains(t.id)
+        let starred = if t.status == "inbox" { t.pinned } else { t.starred }
+        seeded.push(SyncBaseline {
+            thread_id: t.id.clone()
+            remote_in_inbox: in_inbox
+            remote_unread: t.unread
+            remote_starred: starred
+            remote_history_id: ""
+            last_reconciled_ms: req.now_ms
+        })
+    }
+    move seeded
+}
+
+/// Compute exact Gmail label modifications implied by local SQLite state vs baseline.
+/// Mirrors formally verified `reconcile_desired_labels` in `state_machines.blood`.
+pub fn reconcile_plan_push(state: AppState, req: ReconcilePushPlanRequest) -> ReconcilePushPlan {
+    let base_map: Map<str, SyncBaseline> = Map.new<str, SyncBaseline>()
+    for b in req.baselines {
+        base_map.insert(b.thread_id.clone(), b.clone())
+    }
+    let ops: Vec<LabelDriftOp> = []
+    for t in state.threads {
+        if !is_gmail_id(t.id) { continue }
+        let .Some(base) = base_map.get_view(t.id) else { continue }
+
+        let desired_in_inbox = t.status == "inbox"
+        let desired_unread = t.unread
+        let desired_starred = if desired_in_inbox { t.pinned } else { base.remote_starred }
+
+        let add_ids: Vec<str> = []
+        let remove_ids: Vec<str> = []
+
+        if desired_in_inbox != base.remote_in_inbox {
+            if desired_in_inbox { add_ids.push("INBOX") } else { remove_ids.push("INBOX") }
+        }
+        if desired_unread != base.remote_unread {
+            if desired_unread { add_ids.push("UNREAD") } else { remove_ids.push("UNREAD") }
+        }
+        if desired_starred != base.remote_starred {
+            if desired_starred { add_ids.push("STARRED") } else { remove_ids.push("STARRED") }
+        }
+
+        if !add_ids.is_empty() || !remove_ids.is_empty() {
+            ops.push(LabelDriftOp {
+                thread_id: t.id.clone()
+                add_label_ids: move add_ids
+                remove_label_ids: move remove_ids
+                desired: SyncBaseline {
+                    thread_id: t.id.clone()
+                    remote_in_inbox: desired_in_inbox
+                    remote_unread: desired_unread
+                    remote_starred: desired_starred
+                    // Clear historyId so Phase 2 Pull inspects the thread once for concurrent edits.
+                    remote_history_id: ""
+                    last_reconciled_ms: base.last_reconciled_ms
+                }
+            })
+        }
+    }
+    let pending_count = if state.gmail_connected { ops.len() + req.pending_send_count } else { 0 }
+    ReconcilePushPlan {
+        ops: move ops
+        pending_count: pending_count
+    }
+}
+
+/// Plan minimal Gmail detail fetches across a 500+ paginated inbox using `historyId` diffing,
+/// enforcing the strict Push-before-Pull guard from `ReconcileState`.
+pub fn reconcile_plan_pull(state: AppState, req: ReconcilePullPlanRequest) -> ReconcilePullPlan {
+    let push_check = reconcile_plan_push(state, ReconcilePushPlanRequest {
+        baselines: req.baselines.clone()
+        pending_send_count: 0
+    })
+    if !push_check.ops.is_empty() {
+        return ReconcilePullPlan {
+            blocked_by_local_drift: true
+            to_fetch_ids: []
+            external_missing_ids: []
+            unchanged_count: 0
+        }
+    }
+
+    let local_status_map: Map<str, str> = Map.new<str, str>()
+    for t in state.threads {
+        if is_gmail_id(t.id) {
+            local_status_map.insert(t.id.clone(), t.status.clone())
+        }
+    }
+    let base_map: Map<str, SyncBaseline> = Map.new<str, SyncBaseline>()
+    for b in req.baselines {
+        base_map.insert(b.thread_id.clone(), b.clone())
+    }
+
+    let inbox_ref_set: Set<str> = Set.new<str>()
+    let to_fetch: Vec<str> = []
+    let unchanged: u64 = 0
+
+    for r in req.inbox_refs {
+        if r.thread_id.is_empty() || inbox_ref_set.contains(r.thread_id) { continue }
+        inbox_ref_set.insert(r.thread_id.clone())
+
+        let local_st_opt = local_status_map.get_view(r.thread_id)
+        let base_opt = base_map.get_view(r.thread_id)
+        let needs_fetch = match (local_st_opt, base_opt) {
+            (.Some(st), .Some(b)) => {
+                r.history_id.is_empty() ||
+                b.remote_history_id.is_empty() ||
+                r.history_id != b.remote_history_id ||
+                st != "inbox" ||
+                !b.remote_in_inbox
+            },
+            _ => true,
+        }
+        if needs_fetch {
+            to_fetch.push(r.thread_id.clone())
+        } else {
+            unchanged += 1
+        }
+    }
+
+    let missing: Vec<str> = []
+    if !req.inbox_truncated {
+        for t in state.threads {
+            if !is_gmail_id(t.id) || t.status != "inbox" { continue }
+            if inbox_ref_set.contains(t.id) { continue }
+            if base_map.get_view(t.id) is .Some(b) {
+                if b.remote_in_inbox {
+                    missing.push(t.id.clone())
+                }
+            }
+        }
+    }
+
+    ReconcilePullPlan {
+        blocked_by_local_drift: false
+        to_fetch_ids: move to_fetch
+        external_missing_ids: move missing
+        unchanged_count: unchanged
+    }
+}
+
+priv fn parse_label_flags(labels: [str]) -> (bool, bool, bool) {
+    let in_inbox = false
+    let unread = false
+    let starred = false
+    for lbl in labels {
+        let low = to_ascii_lower(lbl)
+        if low == "inbox" { in_inbox = true }
+        if low == "unread" { unread = true }
+        if low == "starred" { starred = true }
+    }
+    (in_inbox, unread, starred)
+}
+
+/// Merge fetched Gmail threads and 404 deletions into `AppState` and produce updated baselines.
+/// Guards against overwriting in-flight local edits and protects locally snoozed threads.
+pub fn reconcile_apply_pull(move state: AppState, req: ReconcilePullApplyRequest) -> ReconcilePullApplyResult {
+    let s = move state
+    let was_connected = s.gmail_connected
+
+    // Any thread whose local state drifted while the network fetch was in flight is skipped.
+    let drift_plan = reconcile_plan_push(s, ReconcilePushPlanRequest {
+        baselines: req.baselines.clone()
+        pending_send_count: 0
+    })
+    let drifted_ids: Set<str> = Set.new<str>()
+    for op in drift_plan.ops {
+        drifted_ids.insert(op.thread_id.clone())
+    }
+
+    let _ = migrate_stack_rules(mut s)
+    let existing_map: Map<str, Thread> = Map.new<str, Thread>()
+    if !was_connected && req.is_initial_chunk {
+        s.known_senders = []
+        s.muted_senders = []
+        s.undo_stack = []
+        s.cleared_today = 0
+        s.threads = []
+    } else {
+        for t in move s.threads {
+            existing_map.insert(t.id.clone(), move t)
+        }
+    }
+
+    let known_ci: Set<str> = Set.new<str>()
+    for ks in s.known_senders {
+        known_ci.insert(to_ascii_lower(ks))
+    }
+    for ks in req.known_senders {
+        let clean = ks.trim()
+        let low = to_ascii_lower(clean)
+        if !clean.is_empty() && !known_ci.contains(low) {
+            known_ci.insert(move low)
+            s.known_senders.push(clean)
+        }
+    }
+
+    let baseline_updates: Vec<SyncBaseline> = []
+    let changed = !req.silent || !was_connected
+    let pulled_count: u64 = 0
+    let new_inbox_count: u64 = 0
+    let snoozed_preserved: u64 = 0
+
+    for raw in req.fetched_threads {
+        if raw.id.is_empty() || drifted_ids.contains(raw.id) { continue }
+        let (is_inbox, is_unread, is_starred) = parse_label_flags(raw.label_ids.view_of())
+        let next_base = SyncBaseline {
+            thread_id: raw.id.clone()
+            remote_in_inbox: is_inbox
+            remote_unread: is_unread
+            remote_starred: is_starred
+            remote_history_id: raw.history_id.clone()
+            last_reconciled_ms: req.now_ms
+        }
+
+        let existing_opt = existing_map.remove(raw.id)
+        if existing_opt is .Some(local) {
+            // Snooze protection: keep locally snoozed threads snoozed when Gmail simply
+            // reports !INBOX with no newer reply, while syncing read/unread and star.
+            if local.status == "snoozed" && !is_inbox && raw.internal_date_ms <= local.updated_ms {
+                let updated_local = local
+                if updated_local.unread != is_unread {
+                    updated_local.unread = is_unread
+                    changed = true
+                }
+                updated_local.pinned = false
+                updated_local.starred = is_starred
+                existing_map.insert(updated_local.id.clone(), move updated_local)
+                baseline_updates.push(move next_base)
+                snoozed_preserved += 1
+                continue
+            }
+
+            let expected_status = if is_inbox { "inbox" } else { "done" }
+            let expected_pinned = is_inbox && is_starred
+            if local.status != expected_status ||
+               local.unread != is_unread ||
+               local.pinned != expected_pinned ||
+               local.starred != is_starred ||
+               raw.internal_date_ms > local.updated_ms ||
+               local.subject != raw.subject ||
+               local.snippet != raw.snippet {
+                changed = true
+            }
+        } else {
+            changed = true
+            if was_connected && is_inbox {
+                new_inbox_count += 1
+            }
+        }
+
+        let th = gmail_to_thread(raw)
+        if (!th.unread || th.sent_by_me) && !th.sender_email.is_empty() {
+            let low = to_ascii_lower(th.sender_email)
+            if !known_ci.contains(low) {
+                known_ci.insert(move low)
+                s.known_senders.push(th.sender_email.clone())
+            }
+        }
+        existing_map.insert(th.id.clone(), move th)
+        baseline_updates.push(move next_base)
+        pulled_count += 1
+    }
+
+    for del_id in req.deleted_ids {
+        if del_id.is_empty() || drifted_ids.contains(del_id) { continue }
+        if existing_map.remove(del_id) is .Some(local) {
+            let gone = local
+            if gone.status != "done" || gone.pinned || gone.unread {
+                changed = true
+            }
+            gone.status = "done"
+            gone.pinned = false
+            gone.unread = false
+            existing_map.insert(gone.id.clone(), move gone)
+        }
+        baseline_updates.push(SyncBaseline {
+            thread_id: del_id.clone()
+            remote_in_inbox: false
+            remote_unread: false
+            remote_starred: false
+            remote_history_id: ""
+            last_reconciled_ms: req.now_ms
+        })
+    }
+
+    let next_threads: Vec<Thread> = []
+    let keys: Vec<str> = []
+    for k in existing_map.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if existing_map.remove(k) is .Some(th) {
+            next_threads.push(move th)
+        }
+    }
+    next_threads.sort_by { (a: Thread, b: Thread) -> Ordering => b.updated_ms.cmp(a.updated_ms) }
+    s.threads = move next_threads
+
+    if !req.account_email.is_empty() {
+        s.account_email = req.account_email.clone()
+        s.gmail_connected = true
+    }
+
+    ReconcilePullApplyResult {
+        state: move s
+        baseline_updates: move baseline_updates
+        changed: changed
+        pulled_count: pulled_count
+        new_inbox_count: new_inbox_count
+        snoozed_preserved: snoozed_preserved
+    }
+}
+
+/// Detect whether an email message body looks like HTML rather than plain text.
+pub fn looks_like_html(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    let low = to_ascii_lower(trimmed)
+    if low.starts_with("<!doctype html") ||
+       low.starts_with("<html") ||
+       low.starts_with("<head") ||
+       low.starts_with("<body") ||
+       low.starts_with("<meta") ||
+       low.starts_with("<style") {
+        return true
+    }
+    if low.contains("<br") && (low.contains("<br>") || low.contains("<br/>") || low.contains("<br />")) {
+        return true
+    }
+    let tags = [
+        "p", "div", "table", "tr", "td", "th", "a",
+        "h1", "h2", "h3", "h4", "h5", "h6",
+        "ul", "ol", "li", "blockquote", "section", "article",
+        "center", "font", "span", "strong", "em"
+    ]
+    for tag in tags {
+        if low.contains("<$tag") && low.contains("</$tag>") {
+            return true
+        }
+    }
+    false
+}
+
+/// Compute avatar initials for a sender name.
+pub fn initials_of(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "?" }
+    let parts = trimmed.split(" ")
+    let first = ""
+    let second = ""
+    for p in parts {
+        let w = p.trim()
+        if w.is_empty() { continue }
+        if first.is_empty() {
+            first = w
+        } else if second.is_empty() {
+            second = w
+            break
+        }
+    }
+    if !first.is_empty() && !second.is_empty() {
+        let c1 = first[0..first.floor_char_boundary(1)].clone()
+        if first.len() > 0 && !first.is_char_boundary(1) {
+            let b = first.floor_char_boundary(2)
+            c1 = first[0..b].clone()
+        }
+        let d1 = second[0..second.floor_char_boundary(1)].clone()
+        if second.len() > 0 && !second.is_char_boundary(1) {
+            let b = second.floor_char_boundary(2)
+            d1 = second[0..b].clone()
+        }
+        return to_ascii_upper("$c1$d1")
+    }
+    let take = if first.len() >= 2 { first.floor_char_boundary(2) } else { first.len() }
+    if take == 0 { "?" } else { to_ascii_upper(first[0..take].clone()) }
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Format reading time seconds into a calm human-readable label.
+pub fn format_read_time(secs: u64) -> str {
+    if secs < 45 { return "under 1 min read" }
+    let mins = (secs + 30) / 60
+    let clamped = if mins == 0 { 1 } else { mins }
+    "$clamped min read"
+}
+
+/// Compute live word count and estimated reading time label for Compose.
+pub fn compute_compose_stats(text: str) -> ComposeStatsResult {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ComposeStatsResult { words: 0, label: "" }
+    }
+    let words: u64 = 0
+    let in_word = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_ws = b == 32 || b == 10 || b == 13 || b == 9
+        if !is_ws && !in_word {
+            words += 1
+            in_word = true
+        } else if is_ws {
+            in_word = false
+        }
+    }
+    if words == 0 {
+        return ComposeStatsResult { words: 0, label: "" }
+    }
+    let word_noun = if words == 1 { "word" } else { "words" }
+    let read_lbl = if words < 120 {
+        "under 1 min read"
+    } else {
+        let mins = (words + 110) / 220
+        let m = if mins == 0 { 1 } else { mins }
+        "$m min read"
+    }
+    ComposeStatsResult {
+        words: words
+        label: "$words $word_noun · $read_lbl"
+    }
+}
+
+/// Compute snooze label and target timestamp in Blood.
+pub fn compute_snooze_preset(preset: str, now_ms: i64) -> SnoozePresetResult {
+    let base = if now_ms > 0 { now_ms } else { 1798432000000 }
+    if preset == "later" {
+        SnoozePresetResult { label: "Today, 6:00 PM", snooze_until_ms: base + 3 * 3600 * 1000 }
+    } else if preset == "weekend" {
+        SnoozePresetResult { label: "Sat, 9:00 AM", snooze_until_ms: base + 3 * 24 * 3600 * 1000 }
+    } else if preset == "nextweek" {
+        SnoozePresetResult { label: "Next Mon, 8:00 AM", snooze_until_ms: base + 7 * 24 * 3600 * 1000 }
+    } else {
+        SnoozePresetResult { label: "Tomorrow, 8:00 AM", snooze_until_ms: base + 24 * 3600 * 1000 }
+    }
+}

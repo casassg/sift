@@ -1,0 +1,20 @@
+Package {
+    name: "sift_ui"
+    version: "0.1.0"
+    entry: "sift_ui.root"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "sift", caps: [] }
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web"
+                rev: "49f7dca595840836a4edbdd2894113de9f5e3cd0"
+                path: "pkg/web"
+            }
+            caps: []
+        }
+    ]
+    ffi: Ffi { symbols: ["bw_*"] }
+}
