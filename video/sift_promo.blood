@@ -1,0 +1,577 @@
+/// Sift launch film. Minimalist client-side email: Stack Rules fold noise, swipe clears to calm.
+/// Stage coordinates: 960 x 540 points (1920 x 1080 at 2x, 60 fps). Built in Blood with Bloodshot.
+namespace bloodshot.sift_promo
+
+// Palette — Sift Dark Study + Botanical Pine
+priv const BG: ui.Color = ui.Color.srgb(14u8, 16u8, 19u8, 1.0)
+priv const CARD_BG: ui.Color = ui.Color.srgb(22u8, 25u8, 30u8, 1.0)
+priv const CARD_BORDER: ui.Color = ui.Color.srgb(46u8, 52u8, 63u8, 1.0)
+priv const ROW_BG: ui.Color = ui.Color.srgb(29u8, 33u8, 40u8, 1.0)
+priv const STACK_BG: ui.Color = ui.Color.srgb(25u8, 35u8, 34u8, 1.0)
+priv const STACK_BORDER: ui.Color = ui.Color.srgb(42u8, 86u8, 73u8, 1.0)
+priv const HAIRLINE: ui.Color = ui.Color.srgb(38u8, 44u8, 54u8, 1.0)
+priv const PINE: ui.Color = ui.Color.srgb(66u8, 184u8, 146u8, 1.0)
+priv const PINE_DEEP: ui.Color = ui.Color.srgb(27u8, 94u8, 75u8, 1.0)
+priv const PINE_BED: ui.Color = ui.Color.srgb(22u8, 68u8, 55u8, 1.0)
+priv const PILL_BG: ui.Color = ui.Color.srgb(26u8, 30u8, 37u8, 1.0)
+priv const INK: ui.Color = ui.Color.srgb(245u8, 247u8, 250u8, 1.0)
+priv const INK_SEC: ui.Color = ui.Color.srgb(190u8, 199u8, 211u8, 1.0)
+priv const INK_MUTED: ui.Color = ui.Color.srgb(164u8, 174u8, 188u8, 1.0)
+
+// Window layout (centered on 960 x 540 stage)
+priv const WIN_X: f32 = 110.0
+priv const WIN_Y: f32 = 46.0
+priv const WIN_W: f32 = 740.0
+priv const WIN_H: f32 = 448.0
+
+priv const ROW_X: f32 = 132.0
+priv const ROW_W: f32 = 696.0
+priv const ROW_H: f32 = 48.0
+priv const ROW_STEP: f32 = 56.0
+priv const ROW_Y0: f32 = 154.0
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+
+priv fn ease_out_cubic(u: f32) -> f32 {
+    let c = ui.clamp01(u)
+    let inv = 1.0 - c
+    1.0 - inv * inv * inv
+}
+
+priv fn ease_out_expo(u: f32) -> f32 {
+    let c = ui.clamp01(u)
+    if c >= 1.0 { return 1.0 }
+    if c <= 0.0 { return 0.0 }
+    let inv = 1.0 - c
+    1.0 - inv * inv * inv * inv
+}
+
+priv fn with_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { a: c.a * ui.clamp01(a), ..c }
+}
+
+priv fn draw_email_row(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    y: f32,
+    tx: f32,
+    alpha: f32,
+    unread: bool,
+    sender: str,
+    subject: str,
+    time_lbl: str,
+    time_w: f32,
+) {
+    if alpha <= 0.01 { return }
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { tx: tx, opacity: alpha })
+    let rect = ui.Rect.new(ROW_X, y, ROW_W, ROW_H)
+    let _ = bloodshot.draw_panel(mut v, "${key}_bg", rect, bloodshot.PanelSpec {
+        radius: 10.0
+        fill: ROW_BG
+        border: HAIRLINE
+        border_w: 1.0
+    })
+    if unread {
+        let dot = ui.Rect.new(ROW_X + 16.0, y + 20.5, 7.0, 7.0)
+        let _ = bloodshot.draw_panel(mut v, "${key}_dot", dot, bloodshot.PanelSpec {
+            radius: 3.5
+            fill: PINE
+        })
+    }
+    bloodshot.draw_text(mut v, mut stage, "${key}_s", sender, bloodshot.TextSpec {
+        x: ROW_X + 34.0
+        y: y + 15.0
+        size_pt: 13.5
+        face: if unread { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+        ink: INK
+    })
+    bloodshot.draw_text(mut v, mut stage, "${key}_sub", subject, bloodshot.TextSpec {
+        x: ROW_X + 186.0
+        y: y + 15.0
+        size_pt: 13.5
+        face: ui.FACE_REGULAR
+        ink: INK_SEC
+    })
+    bloodshot.draw_text(mut v, mut stage, "${key}_t", time_lbl, bloodshot.TextSpec {
+        x: ROW_X + ROW_W - 18.0 - time_w
+        y: y + 16.0
+        size_pt: 12.0
+        face: ui.FACE_REGULAR
+        ink: INK_MUTED
+    })
+    stage.layer_end(v)
+}
+
+priv fn draw_stack_row(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    y: f32,
+    tx: f32,
+    alpha: f32,
+    flash_amt: f32,
+    title: str,
+    title_w: f32,
+    count_str: str,
+    subtitle: str,
+    time_lbl: str,
+    time_w: f32,
+) {
+    if alpha <= 0.01 { return }
+    let border_col = bloodshot.mix_color(STACK_BORDER, PINE, ui.clamp01(flash_amt))
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { tx: tx, opacity: alpha })
+    let rect = ui.Rect.new(ROW_X, y, ROW_W, ROW_H)
+    let _ = bloodshot.draw_panel(mut v, "${key}_bg", rect, bloodshot.PanelSpec {
+        radius: 10.0
+        fill: STACK_BG
+        border: border_col
+        border_w: 1.0
+    })
+    // Minimal stack indicator bar on left
+    let bar = ui.Rect.new(ROW_X + 14.0, y + 14.0, 3.0, 20.0)
+    let _ = bloodshot.draw_panel(mut v, "${key}_bar", bar, bloodshot.PanelSpec {
+        radius: 1.5
+        fill: PINE
+    })
+    bloodshot.draw_text(mut v, mut stage, "${key}_title", title, bloodshot.TextSpec {
+        x: ROW_X + 30.0
+        y: y + 15.0
+        size_pt: 13.5
+        face: ui.FACE_SEMIBOLD
+        ink: INK
+    })
+    let badge_x = ROW_X + 38.0 + title_w
+    let badge = ui.Rect.new(badge_x, y + 14.0, 24.0, 20.0)
+    let _ = bloodshot.draw_pill(mut v, "${key}_cnt_bg", badge, bloodshot.PillSpec {
+        fill: PINE_DEEP
+    })
+    bloodshot.draw_text(mut v, mut stage, "${key}_cnt", count_str, bloodshot.TextSpec {
+        x: badge_x + 8.0
+        y: y + 16.0
+        size_pt: 11.5
+        face: ui.FACE_SEMIBOLD
+        ink: INK
+    })
+    bloodshot.draw_text(mut v, mut stage, "${key}_sub", subtitle, bloodshot.TextSpec {
+        x: badge_x + 38.0
+        y: y + 15.0
+        size_pt: 13.0
+        face: ui.FACE_REGULAR
+        ink: INK_SEC
+    })
+    bloodshot.draw_text(mut v, mut stage, "${key}_t", time_lbl, bloodshot.TextSpec {
+        x: ROW_X + ROW_W - 18.0 - time_w
+        y: y + 16.0
+        size_pt: 12.0
+        face: ui.FACE_REGULAR
+        ink: INK_MUTED
+    })
+    stage.layer_end(v)
+}
+
+priv fn draw_swipe_done_bed(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    y: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.01 { return }
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: alpha })
+    let rect = ui.Rect.new(ROW_X, y, ROW_W, ROW_H)
+    let _ = bloodshot.draw_panel(mut v, "${key}_bed", rect, bloodshot.PanelSpec {
+        radius: 10.0
+        fill: PINE_BED
+        border: PINE
+        border_w: 1.0
+    })
+    bloodshot.draw_text(mut v, mut stage, "${key}_bed_lbl", "Done", bloodshot.TextSpec {
+        x: ROW_X + 22.0
+        y: y + 15.0
+        size_pt: 13.5
+        face: ui.FACE_SEMIBOLD
+        ink: INK
+    })
+    stage.layer_end(v)
+}
+
+@derive(Copy)
+pub struct SiftRig {
+    pub w_time_942: f32
+    pub w_time_938: f32
+    pub w_time_935: f32
+    pub w_time_912: f32
+    pub w_time_850: f32
+    pub w_otp_title: f32
+    pub w_unsub_title: f32
+    pub w_status_5: f32
+    pub w_status_3: f32
+    pub w_status_2: f32
+    pub w_status_1: f32
+    pub w_caption_1: f32
+    pub w_caption_2: f32
+    pub w_caption_3: f32
+    pub w_brand: f32
+    pub w_tagline: f32
+    pub w_url: f32
+    pub w_pill_1: f32
+    pub w_pill_2: f32
+    pub w_pill_3: f32
+    pub w_pill_4: f32
+}
+
+impl bloodshot.Painter for SiftRig {
+    fn draw(r: SiftRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let g = clock()
+        let cut_outro = g.beat_ns(11)
+
+        let root_st = v.style(ui.Style { bg: .Some(BG) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark())
+
+            if t < cut_outro {
+                // === ACT 1-3: Minimalist Inbox -> Stack Rules -> Swipe Triage ===
+                let intro_u = ease_out_expo(bloodshot.ramp(t, 0, bloodshot.ms(380)))
+                let fold_otp = ease_out_cubic(bloodshot.ramp(t, g.beat_ns(3), bloodshot.ms(340)))
+                let fold_unsub = ease_out_cubic(bloodshot.ramp(t, g.beat_ns(5), bloodshot.ms(340)))
+                let swipe_otp = ease_out_cubic(bloodshot.ramp(t, g.beat_ns(7), bloodshot.ms(400)))
+                let collapse_otp = ease_out_cubic(bloodshot.ramp(t, g.beat_ns(7) + bloodshot.ms(260), bloodshot.ms(280)))
+                let swipe_unsub = ease_out_cubic(bloodshot.ramp(t, g.beat_ns(9), bloodshot.ms(400)))
+
+                let otp_flash = bloodshot.flash(t, g.beat_ns(3) + bloodshot.ms(140), bloodshot.ms(420))
+                let unsub_flash = bloodshot.flash(t, g.beat_ns(5) + bloodshot.ms(140), bloodshot.ms(420))
+
+                // Main Sift window shell
+                let win_y = WIN_Y + (1.0 - intro_u) * 14.0
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: intro_u })
+                let _ = bloodshot.draw_panel(mut v, "win_card", ui.Rect.new(WIN_X, win_y, WIN_W, WIN_H), bloodshot.PanelSpec {
+                    radius: 16.0
+                    fill: CARD_BG
+                    border: CARD_BORDER
+                    border_w: 1.0
+                    shadow_alpha: 0.45
+                })
+                // Top bar
+                bloodshot.draw_text(mut v, mut stage, "hdr_inbox", "Inbox", bloodshot.TextSpec {
+                    x: WIN_X + 26.0
+                    y: win_y + 20.0
+                    size_pt: 20.0
+                    face: ui.FACE_SEMIBOLD
+                    ink: INK
+                })
+
+                // Quiet status counter on right of top bar
+                let status_txt = if t >= g.beat_ns(9) + bloodshot.ms(240) {
+                    "1 email left"
+                } else if t >= g.beat_ns(7) + bloodshot.ms(240) {
+                    "2 items left"
+                } else if t >= g.beat_ns(5) + bloodshot.ms(160) {
+                    "3 items in view"
+                } else {
+                    "5 unread"
+                }
+                let status_w = if t >= g.beat_ns(9) + bloodshot.ms(240) {
+                    r.w_status_1
+                } else if t >= g.beat_ns(7) + bloodshot.ms(240) {
+                    r.w_status_2
+                } else if t >= g.beat_ns(5) + bloodshot.ms(160) {
+                    r.w_status_3
+                } else {
+                    r.w_status_5
+                }
+                bloodshot.draw_text(mut v, mut stage, "hdr_status", status_txt, bloodshot.TextSpec {
+                    x: WIN_X + WIN_W - 26.0 - status_w
+                    y: win_y + 25.0
+                    size_pt: 12.5
+                    face: ui.FACE_MEDIUM
+                    ink: if t >= g.beat_ns(9) + bloodshot.ms(240) { PINE } else { INK_MUTED }
+                })
+
+                // Horizon Progress Line
+                let hz_y = win_y + 62.0
+                let _ = bloodshot.draw_panel(mut v, "hz_track", ui.Rect.new(WIN_X, hz_y, WIN_W, 2.5), bloodshot.PanelSpec {
+                    fill: HAIRLINE
+                })
+                let hz_frac = 0.16 + fold_otp * 0.12 + fold_unsub * 0.12 + swipe_otp * 0.28 + swipe_unsub * 0.32
+                let _ = bloodshot.draw_panel(mut v, "hz_fill", ui.Rect.new(WIN_X, hz_y, WIN_W * ui.clamp01(hz_frac), 2.5), bloodshot.PanelSpec {
+                    fill: PINE
+                })
+
+                // Section label
+                bloodshot.draw_text(mut v, mut stage, "sec_today", "Today", bloodshot.TextSpec {
+                    x: WIN_X + 26.0
+                    y: win_y + 80.0
+                    size_pt: 12.0
+                    face: ui.FACE_SEMIBOLD
+                    ink: INK_MUTED
+                })
+                stage.layer_end(v)
+
+                let base_y0 = win_y + 108.0
+
+                // Row 0: Maya Lin (important human email — stays steady at top)
+                draw_email_row(
+                    mut v, mut stage, "r_maya",
+                    base_y0, 0.0, intro_u, true,
+                    "Maya Lin", "Blood WASM sync architecture", "9:42 AM", r.w_time_942,
+                )
+
+                // Slot 1: GitHub + AWS -> One-time passwords stack -> swipe right to Done
+                let y_slot1 = base_y0 + ROW_STEP
+                let raw_otp_alpha = intro_u * (1.0 - fold_otp)
+                draw_email_row(
+                    mut v, mut stage, "r_gh",
+                    y_slot1, 0.0, raw_otp_alpha, true,
+                    "GitHub", "Verification code: 482910", "9:38 AM", r.w_time_938,
+                )
+                draw_email_row(
+                    mut v, mut stage, "r_aws",
+                    base_y0 + ROW_STEP * (2.0 - fold_otp), 0.0, raw_otp_alpha, true,
+                    "AWS", "Your one-time password", "9:35 AM", r.w_time_935,
+                )
+
+                let otp_bed_alpha = if swipe_otp > 0.01 && collapse_otp < 0.99 {
+                    ui.clamp01(swipe_otp * 3.0) * (1.0 - collapse_otp)
+                } else { 0.0 }
+                draw_swipe_done_bed(mut v, mut stage, "bed_otp", y_slot1, otp_bed_alpha)
+
+                let otp_stack_alpha = fold_otp * (1.0 - ease_out_cubic(ui.clamp01((swipe_otp - 0.15) / 0.85)))
+                draw_stack_row(
+                    mut v, mut stage, "st_otp",
+                    y_slot1, swipe_otp * 112.0, otp_stack_alpha, otp_flash,
+                    "One-time passwords", r.w_otp_title, "2", "GitHub, AWS", "9:38 AM", r.w_time_938,
+                )
+
+                // Slot 2: Substack + Linear -> Unsubscribe stack -> slides up -> swipe right to Done
+                let y_unsub_base = base_y0 + ROW_STEP * (3.0 - fold_otp - collapse_otp)
+                let raw_unsub_alpha = intro_u * (1.0 - fold_unsub)
+                draw_email_row(
+                    mut v, mut stage, "r_sub",
+                    y_unsub_base, 0.0, raw_unsub_alpha, true,
+                    "Substack", "Weekend Systems Digest", "9:12 AM", r.w_time_912,
+                )
+                draw_email_row(
+                    mut v, mut stage, "r_lin",
+                    base_y0 + ROW_STEP * (4.0 - fold_otp - fold_unsub), 0.0, raw_unsub_alpha, false,
+                    "Linear", "Design tokens updated", "8:50 AM", r.w_time_850,
+                )
+
+                let unsub_bed_alpha = if swipe_unsub > 0.01 {
+                    let bed_in = ui.clamp01(swipe_unsub * 3.0)
+                    let bed_out = 1.0 - ease_out_cubic(bloodshot.ramp(t, g.beat_ns(9) + bloodshot.ms(320), bloodshot.ms(260)))
+                    bed_in * bed_out
+                } else { 0.0 }
+                draw_swipe_done_bed(mut v, mut stage, "bed_unsub", y_unsub_base, unsub_bed_alpha)
+
+                let unsub_stack_alpha = fold_unsub * (1.0 - ease_out_cubic(ui.clamp01((swipe_unsub - 0.15) / 0.85)))
+                draw_stack_row(
+                    mut v, mut stage, "st_unsub",
+                    y_unsub_base, swipe_unsub * 112.0, unsub_stack_alpha, unsub_flash,
+                    "Unsubscribe", r.w_unsub_title, "2", "Substack, Linear", "9:12 AM", r.w_time_912,
+                )
+
+                // Quiet bottom caption explaining what just happened
+                let cap_y = WIN_Y + WIN_H - 36.0
+                if t < g.beat_ns(3) {
+                    let a = intro_u * (1.0 - bloodshot.ramp(t, g.beat_ns(3) - bloodshot.ms(180), bloodshot.ms(180)))
+                    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: a })
+                    bloodshot.draw_text(mut v, mut stage, "cap1", "Every message arrives chronologically.", bloodshot.TextSpec {
+                        x: 480.0 - r.w_caption_1 * 0.5
+                        y: cap_y
+                        size_pt: 13.0
+                        face: ui.FACE_MEDIUM
+                        ink: INK_MUTED
+                    })
+                    stage.layer_end(v)
+                } else if t < g.beat_ns(7) {
+                    let a_in = bloodshot.ramp(t, g.beat_ns(3), bloodshot.ms(220))
+                    let a_out = 1.0 - bloodshot.ramp(t, g.beat_ns(7) - bloodshot.ms(180), bloodshot.ms(180))
+                    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: a_in * a_out })
+                    bloodshot.draw_text(mut v, mut stage, "cap2", "Stack Rules fold codes and newsletters inline.", bloodshot.TextSpec {
+                        x: 480.0 - r.w_caption_2 * 0.5
+                        y: cap_y
+                        size_pt: 13.0
+                        face: ui.FACE_MEDIUM
+                        ink: PINE
+                    })
+                    stage.layer_end(v)
+                } else {
+                    let a_in = bloodshot.ramp(t, g.beat_ns(7), bloodshot.ms(220))
+                    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: a_in })
+                    bloodshot.draw_text(mut v, mut stage, "cap3", "Swipe right to clear entire stacks. Keep what matters.", bloodshot.TextSpec {
+                        x: 480.0 - r.w_caption_3 * 0.5
+                        y: cap_y
+                        size_pt: 13.0
+                        face: ui.FACE_MEDIUM
+                        ink: PINE
+                    })
+                    stage.layer_end(v)
+                }
+            } else {
+                // === ACT 4: Quiet Sift Brand Lockup (5.5s - 8.0s) ===
+                let out_u = ease_out_expo(bloodshot.ramp(t, cut_outro, bloodshot.ms(460)))
+                let pill_u = ease_out_expo(bloodshot.ramp(t, cut_outro + bloodshot.ms(180), bloodshot.ms(380)))
+                let lift = (1.0 - out_u) * 14.0
+
+                // Sift brand icon (real web/icon-512.png in texture slot 1)
+                let icon_rect = ui.Rect.new(448.0, 126.0 + lift, 64.0, 64.0)
+                stage.image(1u32, icon_rect, out_u)
+
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { ty: lift, opacity: out_u })
+                bloodshot.draw_text(mut v, mut stage, "brand_title", "Sift", bloodshot.TextSpec {
+                    x: 480.0 - r.w_brand * 0.5
+                    y: 208.0
+                    size_pt: 44.0
+                    face: ui.FACE_SEMIBOLD
+                    ink: INK
+                })
+                bloodshot.draw_text(mut v, mut stage, "brand_tag", "Quiet, fast, client-side email. Built in Blood.", bloodshot.TextSpec {
+                    x: 480.0 - r.w_tagline * 0.5
+                    y: 274.0
+                    size_pt: 17.0
+                    face: ui.FACE_REGULAR
+                    ink: INK_SEC
+                })
+                stage.layer_end(v)
+
+                // Feature pills row
+                let gap = 12.0
+                let pad_x = 28.0
+                let pw1 = r.w_pill_1 + pad_x
+                let pw2 = r.w_pill_2 + pad_x
+                let pw3 = r.w_pill_3 + pad_x
+                let pw4 = r.w_pill_4 + pad_x
+                let total_pw = pw1 + pw2 + pw3 + pw4 + gap * 3.0
+                let px1 = 480.0 - total_pw * 0.5
+                let px2 = px1 + pw1 + gap
+                let px3 = px2 + pw2 + gap
+                let px4 = px3 + pw3 + gap
+                let py = 330.0
+                let ph = 30.0
+
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { ty: (1.0 - pill_u) * 8.0, opacity: pill_u })
+                let _ = bloodshot.draw_pill(mut v, "p1", ui.Rect.new(px1, py, pw1, ph), bloodshot.PillSpec { fill: PILL_BG, border: CARD_BORDER, border_w: 1.0 })
+                bloodshot.draw_text(mut v, mut stage, "pt1", "Stack Rules", bloodshot.TextSpec { x: px1 + 14.0, y: py + 7.5, size_pt: 12.5, face: ui.FACE_MEDIUM, ink: INK_SEC })
+
+                let _ = bloodshot.draw_pill(mut v, "p2", ui.Rect.new(px2, py, pw2, ph), bloodshot.PillSpec { fill: PILL_BG, border: CARD_BORDER, border_w: 1.0 })
+                bloodshot.draw_text(mut v, mut stage, "pt2", "Swipe Triage", bloodshot.TextSpec { x: px2 + 14.0, y: py + 7.5, size_pt: 12.5, face: ui.FACE_MEDIUM, ink: INK_SEC })
+
+                let _ = bloodshot.draw_pill(mut v, "p3", ui.Rect.new(px3, py, pw3, ph), bloodshot.PillSpec { fill: PILL_BG, border: CARD_BORDER, border_w: 1.0 })
+                bloodshot.draw_text(mut v, mut stage, "pt3", "Local SQLite", bloodshot.TextSpec { x: px3 + 14.0, y: py + 7.5, size_pt: 12.5, face: ui.FACE_MEDIUM, ink: INK_SEC })
+
+                let _ = bloodshot.draw_pill(mut v, "p4", ui.Rect.new(px4, py, pw4, ph), bloodshot.PillSpec { fill: PILL_BG, border: CARD_BORDER, border_w: 1.0 })
+                bloodshot.draw_text(mut v, mut stage, "pt4", "Zero Server", bloodshot.TextSpec { x: px4 + 14.0, y: py + 7.5, size_pt: 12.5, face: ui.FACE_MEDIUM, ink: INK_SEC })
+
+                bloodshot.draw_text(mut v, mut stage, "brand_url", "gerard.space/sift", bloodshot.TextSpec {
+                    x: 480.0 - r.w_url * 0.5
+                    y: 400.0
+                    size_pt: 14.5
+                    face: ui.FACE_MEDIUM
+                    ink: PINE
+                })
+                stage.layer_end(v)
+            }
+        }
+    }
+}
+
+priv fn build_scene(wav_path: str, icon_path: str) -> bloodshot.Scene<SiftRig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = clock()
+    let total_ns = g.beat_ns(16)
+    let cut_outro = g.beat_ns(11)
+
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Inbox")
+    seq.seek(g.beat_ns(3))
+    let _ = seq.beat("FoldOTP")
+    seq.seek(g.beat_ns(5))
+    let _ = seq.beat("FoldUnsubscribe")
+    seq.seek(g.beat_ns(7))
+    let _ = seq.beat("SwipeOTP")
+    seq.seek(g.beat_ns(9))
+    let _ = seq.beat("SwipeUnsubscribe")
+    seq.seek(cut_outro)
+    let _ = seq.beat("SiftBrand")
+    seq.seek(total_ns)
+
+    // Quiet, tactile soundscape locked to the exact same 120 BPM BeatGrid
+    let track = audio.sfx.Track.new(total_ns, 48000u32)
+    track.add_harmonic_tick(g.beat_s(3), 523.25, -0.18, -16.0)
+    track.add_harmonic_tick(g.beat_s(5), 659.25, 0.18, -16.0)
+    track.wipe_zip(g.beat_ns(7), 220.0, 0.25, 0.18)
+    track.add_harmonic_tick(g.beat_s(7) + 0.14, 783.99, 0.25, -14.0)
+    track.wipe_zip(g.beat_ns(9), 220.0, 0.25, 0.18)
+    track.add_harmonic_tick(g.beat_s(9) + 0.14, 880.0, 0.25, -14.0)
+    track.add_anticipation_riser(g.beat_s(11), 0.30, -24.0)
+    track.verify_chime(cut_outro, audio.sfx.FoleyLevel.Hero)
+    bloodshot.write_wav_i16(wav_path, track.master_clean(-21.5, -2.5))?
+
+    bloodshot.Scene<SiftRig> {
+        title: "Sift — Quiet Client-Side Email"
+        duration_ns: total_ns
+        tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec {
+            shutter_samples: bloodshot.SubSamples(16u8)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        rig: SiftRig {
+            w_time_942: bloodshot.exact_advance("9:42 AM", 12.0, ui.FACE_REGULAR)
+            w_time_938: bloodshot.exact_advance("9:38 AM", 12.0, ui.FACE_REGULAR)
+            w_time_935: bloodshot.exact_advance("9:35 AM", 12.0, ui.FACE_REGULAR)
+            w_time_912: bloodshot.exact_advance("9:12 AM", 12.0, ui.FACE_REGULAR)
+            w_time_850: bloodshot.exact_advance("8:50 AM", 12.0, ui.FACE_REGULAR)
+            w_otp_title: bloodshot.exact_advance("One-time passwords", 13.5, ui.FACE_SEMIBOLD)
+            w_unsub_title: bloodshot.exact_advance("Unsubscribe", 13.5, ui.FACE_SEMIBOLD)
+            w_status_5: bloodshot.exact_advance("5 unread", 12.5, ui.FACE_MEDIUM)
+            w_status_3: bloodshot.exact_advance("3 items in view", 12.5, ui.FACE_MEDIUM)
+            w_status_2: bloodshot.exact_advance("2 items left", 12.5, ui.FACE_MEDIUM)
+            w_status_1: bloodshot.exact_advance("1 email left", 12.5, ui.FACE_MEDIUM)
+            w_caption_1: bloodshot.exact_advance("Every message arrives chronologically.", 13.0, ui.FACE_MEDIUM)
+            w_caption_2: bloodshot.exact_advance("Stack Rules fold codes and newsletters inline.", 13.0, ui.FACE_MEDIUM)
+            w_caption_3: bloodshot.exact_advance("Swipe right to clear entire stacks. Keep what matters.", 13.0, ui.FACE_MEDIUM)
+            w_brand: bloodshot.exact_advance("Sift", 44.0, ui.FACE_SEMIBOLD)
+            w_tagline: bloodshot.exact_advance("Quiet, fast, client-side email. Built in Blood.", 17.0, ui.FACE_REGULAR)
+            w_url: bloodshot.exact_advance("gerard.space/sift", 14.5, ui.FACE_MEDIUM)
+            w_pill_1: bloodshot.exact_advance("Stack Rules", 12.5, ui.FACE_MEDIUM)
+            w_pill_2: bloodshot.exact_advance("Swipe Triage", 12.5, ui.FACE_MEDIUM)
+            w_pill_3: bloodshot.exact_advance("Local SQLite", 12.5, ui.FACE_MEDIUM)
+            w_pill_4: bloodshot.exact_advance("Zero Server", 12.5, ui.FACE_MEDIUM)
+        }
+        images: [bloodshot.ImageSpec { slot: 1u32, path: icon_path.clone() }]
+        cuts: [cut_outro]
+        holds: [bloodshot.Span.new(g.beat_ns(12), total_ns)]
+        auto_glide: true
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => {
+                let tmp_dir = std.sys.temp_dir()
+                let (pid, nonce) = std.sys.Fs.temp_seed("sift-promo")
+                let wav = std.path.join_in(std.path.host_flavor(), tmp_dir, "bloodshot-sift-promo-${pid}-${nonce}.wav")
+                defer { std.sys.Fs.remove(wav) ?? () }
+                let icon_path = std.sys.Env.var("SIFT_ICON_PATH") ?? "target/sift_icon.png"
+                bloodshot.run_scene_cli(build_scene(wav, icon_path)?, opts)
+            }
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Sift Promo: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

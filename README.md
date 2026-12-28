@@ -42,6 +42,18 @@ Sift has no backend server: your browser talks directly to Google's Gmail REST A
    - Paste it into Sift's onboarding / **Settings & Gmail** dialog, or
    - Set `DEFAULT_GMAIL_CLIENT_ID` in [`web/config.js`](web/config.js) so visitors at `https://gerard.space/sift/` get one-click **Continue with Google**.
 
+## Launch Video (Bloodshot)
+
+Sift's 8-second launch film is authored in Blood using [Bloodshot](https://github.com/anomalyco/bloodshot) ([`video/sift_promo.blood`](video/sift_promo.blood)) and published as a GitHub Release asset ([`video-v1`](https://github.com/casassg/sift/releases/tag/video-v1)) rather than committed as a binary to git:
+
+```bash
+# Verify all 480 frames, render 1080p60 MP4 + poster, and upload to a GitHub Release
+./video/render-and-release.sh --tag video-v1
+
+# Or render locally without uploading
+./video/render-and-release.sh --no-release
+```
+
 ## GitHub Pages Deployment
 
 Pushing to `main` triggers [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml), which installs Blood `v0.0.25` + `lld`, runs `blood test` (including all formal verification proofs), compiles `web/sift_engine.wasm`, and publishes `web/` to GitHub Pages.

@@ -2,4 +2,7 @@
 node_modules/
 engine/.blood/
 engine/target/
+.build/
+video/*.mp4
 *.log
+
