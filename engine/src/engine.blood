@@ -551,19 +551,31 @@ pub fn apply_action(move state: AppState, action: Action) -> DispatchResult {
             toast = "$woken snoozed item(s) returned to Inbox"
         }
     } else if action.kind == "import_gmail" {
+        let was_connected = s.gmail_connected
         let imported: u64 = 0
         let merged: Vec<Thread> = []
+        if !was_connected {
+            s.known_senders = []
+            s.muted_senders = []
+            s.undo_stack = []
+            s.cleared_today = 0
+        }
         for raw in action.gmail_threads {
             let th = gmail_to_thread(raw)
+            if (!th.unread || th.sent_by_me) && !th.sender_email.is_empty() && !list_contains_ci(s.known_senders.view_of(), th.sender_email) {
+                s.known_senders.push(th.sender_email.clone())
+            }
             merged.push(move th)
             imported += 1
         }
-        for existing in move s.threads {
-            let dup = false
-            for m in merged {
-                if m.id == existing.id { dup = true }
+        if was_connected {
+            for existing in move s.threads {
+                let dup = false
+                for m in merged {
+                    if m.id == existing.id { dup = true }
+                }
+                if !dup { merged.push(move existing) }
             }
-            if !dup { merged.push(move existing) }
         }
         s.threads = move merged
         if !action.account_email.is_empty() {

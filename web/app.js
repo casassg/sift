@@ -5,6 +5,7 @@ import {
   fetchRecentGmailThreads,
   getSavedClientId,
   getSavedSession,
+  syncActionToGmail,
 } from './gmail-adapter.js';
 
 const STATE_STORAGE_KEY = 'sift_blood_state_v5';
@@ -313,6 +314,7 @@ function runQueryAndRender() {
 function dispatchAction(actionObj, { silent = false, advanceDir = 1 } = {}) {
   const wasOpenId = ui.openThreadId;
   const upcomingId = wasOpenId ? adjacentThread(wasOpenId, advanceDir) : '';
+  const prevThread = actionObj.thread_id ? findThread(actionObj.thread_id) : null;
   const isClearingAction =
     actionObj.kind === 'mark_done' ||
     actionObj.kind === 'toggle_done' ||
@@ -327,6 +329,11 @@ function dispatchAction(actionObj, { silent = false, advanceDir = 1 } = {}) {
   stateObj = result.state;
   stateJson = JSON.stringify(stateObj);
   persistState();
+
+  if (stateObj?.gmail_connected && actionObj.kind !== 'import_gmail' && actionObj.kind !== 'reset_demo') {
+    const nextThread = actionObj.thread_id ? findThread(actionObj.thread_id) : null;
+    syncActionToGmail(actionObj, { prevThread, nextThread });
+  }
 
   if (result.focus_thread_id) {
     ui.openThreadId = result.focus_thread_id;
@@ -1149,7 +1156,7 @@ function wireEvents() {
 
   $('onboarding-gmail-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const clientId = $('onboarding-client-id').value.trim();
+    const clientId = $('onboarding-client-id').value.trim() || getSavedClientId();
     const errEl = $('onboarding-error');
     const btn = $('btn-onboarding-authorize');
     errEl.hidden = true;
@@ -1157,7 +1164,7 @@ function wireEvents() {
     btn.textContent = 'Connecting…';
     try {
       const { accessToken, email } = await authorizeGmail(clientId);
-      const rawThreads = await fetchRecentGmailThreads(accessToken, 20);
+      const rawThreads = await fetchRecentGmailThreads(accessToken, 35);
       markOnboarded();
       closeModal(dlgOnboarding);
       dispatchAction({ kind: 'import_gmail', account_email: email, gmail_threads: rawThreads });
@@ -1408,7 +1415,7 @@ function wireEvents() {
   });
   $('gmail-connect-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const clientId = $('gmail-client-id').value.trim();
+    const clientId = $('gmail-client-id').value.trim() || getSavedClientId();
     const errEl = $('gmail-error');
     const btn = $('btn-gmail-authorize');
     errEl.hidden = true;
@@ -1416,7 +1423,7 @@ function wireEvents() {
     btn.textContent = 'Connecting…';
     try {
       const { accessToken, email } = await authorizeGmail(clientId);
-      const rawThreads = await fetchRecentGmailThreads(accessToken, 20);
+      const rawThreads = await fetchRecentGmailThreads(accessToken, 35);
       closeModal(dlgGmail);
       dispatchAction({ kind: 'import_gmail', account_email: email, gmail_threads: rawThreads });
     } catch (err) {

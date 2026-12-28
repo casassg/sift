@@ -10,7 +10,7 @@
  * Origins such as https://gerard.space).
  */
 export const SIFT_CONFIG = {
-  DEFAULT_GMAIL_CLIENT_ID: '',
+  DEFAULT_GMAIL_CLIENT_ID: '368093756456-kb1r90dul2n2gv9i5v5jmcetk1qu36e3.apps.googleusercontent.com',
   REPO_URL: 'https://github.com/casassg/sift',
   PAGES_ORIGIN: 'https://gerard.space',
   PAGES_URL: 'https://gerard.space/sift/',

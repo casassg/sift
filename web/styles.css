@@ -2634,6 +2634,31 @@ dialog.modal.compose-zen::backdrop {
   margin-top: 4px;
 }
 
+.onboarding-advanced {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+
+.onboarding-advanced summary {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.onboarding-advanced summary:hover {
+  color: var(--ink-secondary);
+}
+
+.onboarding-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
 @media (max-width: 900px) {
   .zen-compose-bar {
     height: 54px;

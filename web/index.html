@@ -383,30 +383,32 @@
 
       <h2 class="onboarding-title">Sign in with Google</h2>
       <p class="onboarding-lead">
-        Because Sift runs purely client-side, Google verifies this site's origin via a public Google Cloud OAuth 2.0 Web Client ID.
+        Your browser connects directly to Gmail over Google OAuth 2.0. No Sift server ever sees your tokens or messages.
       </p>
 
-      <div class="origin-box">
-        <span class="origin-label">Authorized JavaScript origin</span>
-        <div class="origin-row">
-          <code id="onboarding-origin">https://gerard.space</code>
-          <button type="button" class="btn-ghost" id="btn-copy-origin">Copy</button>
-        </div>
-      </div>
-
       <form id="onboarding-gmail-form" class="onboarding-form">
-        <label class="stack-field">
-          <span class="field-label">Google Cloud OAuth Web Client ID</span>
-          <input type="text" id="onboarding-client-id" placeholder="1234567890-abc.apps.googleusercontent.com" autocomplete="off">
-        </label>
-        <p class="onboarding-hint">
-          In Google Cloud Console → <strong>Google Auth Platform → Clients → Web application</strong>, add the origin above, enable the Gmail API, and paste your Web Client ID here.
-        </p>
         <div class="gmail-error" id="onboarding-error" hidden></div>
         <div class="onboarding-actions">
           <button type="submit" class="btn-primary" id="btn-onboarding-authorize">Continue with Google</button>
           <button type="button" class="btn-ghost" id="btn-onboarding-demo2">Use sample inbox</button>
         </div>
+
+        <details class="onboarding-advanced">
+          <summary>Advanced: use a custom Google Cloud Client ID</summary>
+          <div class="onboarding-advanced-body">
+            <div class="origin-box">
+              <span class="origin-label">Authorized JavaScript origin</span>
+              <div class="origin-row">
+                <code id="onboarding-origin">https://gerard.space</code>
+                <button type="button" class="btn-ghost" id="btn-copy-origin">Copy</button>
+              </div>
+            </div>
+            <label class="stack-field">
+              <span class="field-label">Google Cloud OAuth Web Client ID</span>
+              <input type="text" id="onboarding-client-id" placeholder="1234567890-abc.apps.googleusercontent.com" autocomplete="off">
+            </label>
+          </div>
+        </details>
       </form>
     </div>
   </dialog>

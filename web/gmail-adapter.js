@@ -180,48 +180,187 @@ export async function authorizeGmail(clientId) {
 /**
  * Fetch recent Gmail messages and normalize them into Blood `GmailRawThread` objects.
  */
-export async function fetchRecentGmailThreads(accessToken, maxResults = 20) {
-  const listRes = await fetch(`${GMAIL_API_BASE}/messages?maxResults=${maxResults}&q=in:inbox`, {
+export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
+  const listRes = await fetch(`${GMAIL_API_BASE}/threads?maxResults=${maxResults}&q=in:inbox`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!listRes.ok) {
     throw new Error(`Gmail list failed (${listRes.status}).`);
   }
   const listData = await listRes.json();
-  const refs = listData.messages || [];
+  const refs = listData.threads || [];
 
   const detailed = await Promise.all(
     refs.slice(0, maxResults).map(async (ref) => {
-      const res = await fetch(`${GMAIL_API_BASE}/messages/${encodeURIComponent(ref.id)}?format=full`, {
+      const res = await fetch(`${GMAIL_API_BASE}/threads/${encodeURIComponent(ref.id)}?format=full`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!res.ok) return null;
-      const msg = await res.json();
-      const headers = msg.payload?.headers || [];
+      const thread = await res.json();
+      const msgs = thread.messages || [];
+      const latest = msgs[msgs.length - 1];
+      if (!latest) return null;
+
+      const headers = latest.payload?.headers || [];
       const getHeader = (name) =>
         headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value || '';
 
       const from = parseFromHeader(getHeader('From'));
-      const internalMs = Number(msg.internalDate || Date.now());
-      const body = extractPlainBody(msg.payload) || msg.snippet || '';
+      const internalMs = Number(latest.internalDate || Date.now());
+      const body = extractPlainBody(latest.payload) || latest.snippet || '';
       const hasUnsubscribe = Boolean(getHeader('List-Unsubscribe'));
 
+      // Aggregate labelIds across all messages in the thread
+      const labelSet = new Set();
+      for (const m of msgs) {
+        for (const l of m.labelIds || []) labelSet.add(l);
+      }
+
       return {
-        id: `gm-${msg.threadId || msg.id}`,
+        id: `gm-${thread.id}`,
         subject: getHeader('Subject') || '(no subject)',
         from_name: from.name,
         from_email: from.email,
         to_email: getHeader('To') || '',
-        snippet: msg.snippet || body.slice(0, 140),
+        snippet: latest.snippet || body.slice(0, 140),
         body,
         has_unsubscribe: hasUnsubscribe,
         internal_date_ms: internalMs,
         time_label: formatRelativeTime(internalMs),
         day_group: formatDayGroup(internalMs),
-        label_ids: Array.isArray(msg.labelIds) ? msg.labelIds : ['INBOX'],
+        label_ids: labelSet.size ? Array.from(labelSet) : ['INBOX'],
       };
     })
   );
 
   return detailed.filter(Boolean);
+}
+
+function encodeBase64UrlUtf8(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function rawGmailThreadId(siftThreadId) {
+  return String(siftThreadId || '').startsWith('gm-') ? String(siftThreadId).slice(3) : '';
+}
+
+async function modifyGmailThreadLabels(accessToken, siftThreadId, addLabelIds = [], removeLabelIds = []) {
+  const gmId = rawGmailThreadId(siftThreadId);
+  if (!gmId || !accessToken) return;
+  await fetch(`${GMAIL_API_BASE}/threads/${encodeURIComponent(gmId)}/modify`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ addLabelIds, removeLabelIds }),
+  });
+}
+
+async function sendGmailRawMessage(accessToken, { to, subject, body, threadId = '' }) {
+  if (!accessToken || !to || !body) return;
+  const headers = [
+    `To: ${to}`,
+    `Subject: ${subject || '(no subject)'}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+  ];
+  const raw = encodeBase64UrlUtf8(`${headers.join('\r\n')}\r\n\r\n${body}`);
+  const payload = { raw };
+  const gmId = rawGmailThreadId(threadId);
+  if (gmId) payload.threadId = gmId;
+  await fetch(`${GMAIL_API_BASE}/messages/send`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Best-effort background write-back of Sift triage & send actions to Gmail REST API v1
+ * when the user is signed into a live Gmail session.
+ */
+export async function syncActionToGmail(actionObj, { prevThread = null, nextThread = null } = {}) {
+  const { accessToken } = getSavedSession();
+  if (!accessToken) return;
+  try {
+    switch (actionObj.kind) {
+      case 'toggle_done':
+      case 'mark_done':
+      case 'mark_inbox': {
+        if (!nextThread) return;
+        if (nextThread.status === 'done') {
+          await modifyGmailThreadLabels(accessToken, nextThread.id, [], ['INBOX']);
+        } else if (nextThread.status === 'inbox') {
+          await modifyGmailThreadLabels(accessToken, nextThread.id, ['INBOX'], []);
+        }
+        break;
+      }
+      case 'clear_stack':
+      case 'snooze_many': {
+        const ids = actionObj.thread_ids || [];
+        await Promise.all(ids.map((id) => modifyGmailThreadLabels(accessToken, id, [], ['INBOX'])));
+        break;
+      }
+      case 'snooze_thread': {
+        await modifyGmailThreadLabels(accessToken, actionObj.thread_id, [], ['INBOX']);
+        break;
+      }
+      case 'unsnooze_thread': {
+        await modifyGmailThreadLabels(accessToken, actionObj.thread_id, ['INBOX'], []);
+        break;
+      }
+      case 'open_thread':
+      case 'mark_read': {
+        await modifyGmailThreadLabels(accessToken, actionObj.thread_id, [], ['UNREAD']);
+        break;
+      }
+      case 'mark_unread': {
+        await modifyGmailThreadLabels(accessToken, actionObj.thread_id, ['UNREAD'], []);
+        break;
+      }
+      case 'toggle_pin': {
+        if (!nextThread) return;
+        if (nextThread.pinned) {
+          await modifyGmailThreadLabels(accessToken, nextThread.id, ['STARRED', 'INBOX'], []);
+        } else {
+          await modifyGmailThreadLabels(accessToken, nextThread.id, [], ['STARRED']);
+        }
+        break;
+      }
+      case 'reply_thread':
+      case 'reply_and_done':
+      case 'reply_and_wait': {
+        const target = prevThread || nextThread;
+        if (!target) return;
+        const subj = target.subject?.startsWith('Re:') ? target.subject : `Re: ${target.subject || ''}`;
+        await sendGmailRawMessage(accessToken, {
+          to: target.sender_email,
+          subject: subj,
+          body: actionObj.body,
+          threadId: target.id,
+        });
+        if (actionObj.kind === 'reply_and_done') {
+          await modifyGmailThreadLabels(accessToken, target.id, [], ['INBOX']);
+        }
+        break;
+      }
+      case 'compose_thread': {
+        await sendGmailRawMessage(accessToken, {
+          to: actionObj.to_email,
+          subject: actionObj.subject,
+          body: actionObj.body,
+        });
+        break;
+      }
+    }
+  } catch (err) {
+    console.warn('Background Gmail sync skipped:', err);
+  }
 }
