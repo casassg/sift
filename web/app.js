@@ -1370,6 +1370,10 @@ function wireEvents() {
 
   // Full-Page Zen Compose with Live Word Count + Graceful 5s Undo-Send
   $('compose-body').addEventListener('input', updateComposeStats);
+  dlgCompose.querySelector('.zen-discard-btn')?.addEventListener('click', () => {
+    $('compose-form').reset();
+    updateComposeStats();
+  });
   $('compose-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const to = $('compose-to').value.trim();

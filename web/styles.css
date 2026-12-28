@@ -2473,6 +2473,12 @@ dialog.modal.compose-zen::backdrop {
   opacity: 0.55;
 }
 
+.zen-to-row input:focus-visible,
+.zen-subject-input:focus-visible,
+.zen-body-input:focus-visible {
+  outline: none;
+}
+
 .zen-compose-footer {
   height: 44px;
   padding: 0 28px;
