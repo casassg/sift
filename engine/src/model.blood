@@ -130,6 +130,7 @@ pub struct Action {
     pub account_email: str = ""
     pub rule_id: str = ""
     pub rule: Option<StackRule> = Option.None
+    pub known_senders: Vec<str> = []
     pub gmail_threads: Vec<GmailRawThread> = []
 }
 

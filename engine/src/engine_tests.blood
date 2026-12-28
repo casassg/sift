@@ -240,3 +240,93 @@ test "opening a new sender accepts them while archiving unread keeps them unread
     }
     assert new_cnt_after == 1
 }
+
+test "gmail import routes newsletters, bursts, and Sent contacts properly instead of New senders taking over" {
+    let state = build_demo_state()
+    let imported = apply_action(move state, Action {
+        kind: "import_gmail"
+        account_email: "gerard@example.com"
+        known_senders: ["friend@known.dev"]
+        gmail_threads: [
+            GmailRawThread {
+                id: "gm-friend"
+                subject: "Coffee tomorrow?"
+                from_name: "Known Friend"
+                from_email: "friend@known.dev"
+                snippet: "Free at 10?"
+                body: "Free at 10?"
+                internal_date_ms: 1798431000000
+                time_label: "10:00 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            },
+            GmailRawThread {
+                id: "gm-news"
+                subject: "Weekly digest"
+                from_name: "Morning Brew"
+                from_email: "crew@morningbrew.com"
+                snippet: "Top stories today."
+                body: "Top stories today."
+                has_unsubscribe: true
+                internal_date_ms: 1798430000000
+                time_label: "9:40 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            },
+            GmailRawThread {
+                id: "gm-gh1"
+                subject: "PR #1"
+                from_name: "GitHub"
+                from_email: "notifications@github.com"
+                snippet: "Review requested"
+                body: "Review requested"
+                internal_date_ms: 1798429000000
+                time_label: "9:20 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            },
+            GmailRawThread {
+                id: "gm-gh2"
+                subject: "PR #2"
+                from_name: "GitHub"
+                from_email: "notifications@github.com"
+                snippet: "Merged"
+                body: "Merged"
+                internal_date_ms: 1798428000000
+                time_label: "9:00 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            },
+            GmailRawThread {
+                id: "gm-stranger"
+                subject: "Cold intro"
+                from_name: "First Time Sender"
+                from_email: "stranger@unknown.io"
+                snippet: "Nice to meet you"
+                body: "Nice to meet you"
+                internal_date_ms: 1798427000000
+                time_label: "8:40 AM"
+                day_group: "Today"
+                label_ids: ["INBOX", "UNREAD"]
+            }
+        ]
+    })
+
+    let snap = build_snapshot(imported.state, ViewQuery { section: "inbox" })
+    // Known friend sits standalone in Today
+    assert snap.today_threads.len() == 1
+    assert snap.today_threads[0].id == "gm-friend"
+
+    // Stacks: Unsubscribe (1), Same sender GitHub (2), New senders (1: stranger only!)
+    let unsub_cnt: u64 = 0
+    let same_cnt: u64 = 0
+    let new_cnt: u64 = 0
+    for st in snap.stacks {
+        if st.kind == "unsubscribe" { unsub_cnt = st.count }
+        if st.kind == "same_sender" { same_cnt = st.count }
+        if st.kind == "new_sender" { new_cnt = st.count }
+    }
+    assert unsub_cnt == 1
+    assert same_cnt == 2
+    assert new_cnt == 1
+}

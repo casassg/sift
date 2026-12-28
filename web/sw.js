@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sift-pwa-v9';
+const CACHE_NAME = 'sift-pwa-v11';
 const ASSETS = [
   './',
   './index.html',
@@ -13,6 +13,8 @@ const ASSETS = [
   './vendor/sql-wasm.wasm',
   './manifest.webmanifest',
   './icon.svg',
+  './icon-192.png',
+  './icon-512.png',
 ];
 
 self.addEventListener('install', (event) => {

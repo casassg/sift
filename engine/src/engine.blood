@@ -560,6 +560,28 @@ pub fn apply_action(move state: AppState, action: Action) -> DispatchResult {
             s.undo_stack = []
             s.cleared_today = 0
         }
+        // Migrate legacy rule order where rule-new-sender ran first and swallowed newsletters/bursts.
+        if s.stack_rules.get_view(0) is .Some(first_rule) {
+            if first_rule.id == "rule-new-sender" {
+                let reordered: Vec<StackRule> = []
+                let deferred_new: Vec<StackRule> = []
+                for r in move s.stack_rules {
+                    if r.id == "rule-new-sender" {
+                        deferred_new.push(move r)
+                    } else {
+                        reordered.push(move r)
+                    }
+                }
+                for r in move deferred_new { reordered.push(move r) }
+                s.stack_rules = move reordered
+            }
+        }
+        for ks in action.known_senders {
+            let clean = ks.trim()
+            if !clean.is_empty() && !list_contains_ci(s.known_senders.view_of(), clean) {
+                s.known_senders.push(clean)
+            }
+        }
         for raw in action.gmail_threads {
             let th = gmail_to_thread(raw)
             if (!th.unread || th.sent_by_me) && !th.sender_email.is_empty() && !list_contains_ci(s.known_senders.view_of(), th.sender_email) {
@@ -714,7 +736,7 @@ priv fn evaluate_stacks(
                 if id_in_list(claimed.view_of(), t.id) { continue }
                 let hit = false
                 if rule.kind == "new_sender" {
-                    hit = !t.sent_by_me && !list_contains_ci(state.known_senders.view_of(), t.sender_email)
+                    hit = !t.sent_by_me && !t.has_unsubscribe && !list_contains_ci(state.known_senders.view_of(), t.sender_email)
                 } else if rule.kind == "waiting_on" {
                     hit = thread_is_waiting_on(t, rule.window_days, now_ms)
                 } else if rule.kind == "unsubscribe" {

@@ -31,20 +31,11 @@ pub fn detect_unsubscribe(explicit: bool, snippet: str, body: str, labels: [str]
     contains_ci(snippet, "unsubscribe") || contains_ci(body, "unsubscribe") || contains_ci(body, "manage preferences")
 }
 
-/// Default preconfigured Stack Rules: same_sender, new_sender, waiting_on, unsubscribe.
-/// All 4 are fully editable, toggleable, and extensible with custom Stack Rules.
+/// Default preconfigured Stack Rules: waiting_on, unsubscribe, same_sender, new_sender.
+/// Ordered so newsletters and repeated notifications fold into their proper stacks before
+/// genuine first-time individual senders are held in New senders.
 pub fn default_stack_rules() -> Vec<StackRule> {
     [
-        StackRule {
-            id: "rule-new-sender"
-            kind: "new_sender"
-            name: "New senders"
-            description: "Hold mail from first-time senders in a quiet stack until you allow or mute them."
-            enabled: true
-            window_days: 0
-            min_count: 1
-            builtin: true
-        },
         StackRule {
             id: "rule-waiting-on"
             kind: "waiting_on"
@@ -53,6 +44,17 @@ pub fn default_stack_rules() -> Vec<StackRule> {
             enabled: true
             window_days: 2
             min_count: 1
+            builtin: true
+        },
+        StackRule {
+            id: "rule-unsubscribe"
+            kind: "unsubscribe"
+            name: "Unsubscribe"
+            description: "Fold newsletters and broadcasts with an unsubscribe link into one calm stack."
+            enabled: true
+            window_days: 0
+            min_count: 1
+            require_unsubscribe: true
             builtin: true
         },
         StackRule {
@@ -66,14 +68,13 @@ pub fn default_stack_rules() -> Vec<StackRule> {
             builtin: true
         },
         StackRule {
-            id: "rule-unsubscribe"
-            kind: "unsubscribe"
-            name: "Unsubscribe"
-            description: "Fold newsletters and broadcasts with an unsubscribe link into one calm stack."
+            id: "rule-new-sender"
+            kind: "new_sender"
+            name: "New senders"
+            description: "Hold mail from first-time individual senders until you open an email from them."
             enabled: true
             window_days: 0
             min_count: 1
-            require_unsubscribe: true
             builtin: true
         }
     ]

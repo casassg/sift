@@ -2684,5 +2684,69 @@ dialog.modal.compose-zen::backdrop {
   }
 }
 
+/* ==========================================================================
+   Install as PWA button & guide modal (shown only in browser, hidden in PWA)
+   ========================================================================== */
+.install-pwa-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--pine) 32%, var(--hairline));
+  background: var(--pine-soft);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--pine);
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
 
+.install-pwa-btn:hover {
+  background: color-mix(in srgb, var(--pine) 16%, transparent);
+  border-color: color-mix(in srgb, var(--pine) 48%, var(--hairline));
+}
 
+.install-pwa-btn:active {
+  transform: scale(0.98);
+}
+
+.install-pwa-btn[hidden] {
+  display: none;
+}
+
+.install-modal-body {
+  padding: 18px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.install-steps {
+  margin: 0;
+  padding: 14px 16px 14px 32px;
+  border-radius: 10px;
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.install-steps strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .install-pwa-btn {
+    height: 32px;
+    padding: 0 9px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+}

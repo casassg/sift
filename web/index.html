@@ -20,8 +20,10 @@
   <meta name="theme-color" content="#F7F8F9" media="(prefers-color-scheme: light)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Sift">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Inter:wght@400;500;600&family=Lora:ital,wght@0,400;0,500;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -142,12 +144,18 @@
             <span>Pinned</span>
           </button>
 
+          <!-- Quiet Install as PWA button (shown only in web browser, hidden in standalone PWA) -->
+          <button type="button" class="install-pwa-btn" id="btn-install-pwa" hidden title="Install Sift as an app">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Install app</span>
+          </button>
+
           <!-- Mobile quiet header icons (Search lives in the bottom bar) -->
           <button type="button" class="icon-btn mobile-only" id="btn-mobile-rules" aria-label="Stack rules">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
           </button>
           <button type="button" class="icon-btn mobile-only" id="btn-mobile-prefs" aria-label="Settings and Gmail">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
 
           <!-- Desktop command palette button -->
@@ -519,6 +527,16 @@
         </div>
       </div>
 
+      <div class="pref-divider" id="pref-install-divider" hidden></div>
+
+      <div class="pref-row" id="pref-install-row" hidden>
+        <div>
+          <div class="pref-title">Install Sift app</div>
+          <div class="pref-desc">Run Sift in its own window on desktop or Home Screen with offline SQLite cache.</div>
+        </div>
+        <button type="button" class="btn-ghost" id="btn-pref-install-pwa">Install</button>
+      </div>
+
       <div class="pref-divider"></div>
 
       <p class="modal-copy">
@@ -617,6 +635,24 @@
         <div class="shortcut-row"><span>Command palette</span><kbd>⌘K</kbd></div>
         <div class="shortcut-row"><span>Compose / Reply</span><span><kbd>C</kbd> <kbd>R</kbd></span></div>
         <div class="shortcut-row"><span>Send &amp; done / Search</span><span><kbd>⌘⇧↵</kbd> <kbd>/</kbd></span></div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Install as PWA Guide (shown on browsers without one-click beforeinstallprompt, e.g. Safari/iOS) -->
+  <dialog class="modal modal-md" id="dialog-install" closedby="any" aria-labelledby="install-title">
+    <div class="modal-header">
+      <h1 id="install-title">Install Sift</h1>
+      <button type="button" class="icon-btn" data-close-dialog aria-label="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="install-modal-body">
+      <p class="onboarding-lead" id="install-guide-lead">Install Sift as a standalone app with offline SQLite cache.</p>
+      <ol class="install-steps" id="install-guide-steps"></ol>
+      <div class="modal-footer">
+        <button type="button" class="btn-ghost" id="btn-install-dismiss">Hide header button</button>
+        <button type="button" class="btn-primary" data-close-dialog>Got it</button>
       </div>
     </div>
   </dialog>

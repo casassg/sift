@@ -3,6 +3,7 @@ import { SqliteMailboxCache } from './sqlite-cache.js';
 import {
   authorizeGmail,
   fetchRecentGmailThreads,
+  fetchSentKnownSenders,
   getSavedClientId,
   getSavedSession,
   syncActionToGmail,
@@ -13,6 +14,7 @@ const PREF_AUTO_ADVANCE_KEY = 'sift_auto_advance';
 const PREF_FONT_KEY = 'sift_font';
 const PREF_ACCENT_KEY = 'sift_accent';
 const PREF_ONBOARDED_KEY = 'sift_onboarded_v1';
+const PREF_INSTALL_DISMISSED_KEY = 'sift_install_dismissed_v1';
 
 // ============================================================================
 // Runtime UI State (mailbox & Stack Rules live in Blood WASM + SQLite Cache)
@@ -22,6 +24,7 @@ const sqliteCache = new SqliteMailboxCache();
 let stateJson = '';
 let stateObj = null;
 let snapshot = null;
+let deferredInstallPrompt = null;
 
 const ui = {
   section: 'inbox',
@@ -48,6 +51,9 @@ const $ = (id) => document.getElementById(id);
 const elViewTitle = $('view-title');
 const elReadingPace = $('reading-pace');
 const elPinFilterBtn = $('btn-pinned-filter');
+const elInstallPwaBtn = $('btn-install-pwa');
+const elPrefInstallRow = $('pref-install-row');
+const elPrefInstallDivider = $('pref-install-divider');
 const elSearchInput = $('search-input');
 const elMobileSearchBar = $('mobile-search-bar');
 const elMobileSearchInput = $('mobile-search-input');
@@ -82,6 +88,7 @@ const dlgOnboarding = $('dialog-onboarding');
 const dlgGmail = $('dialog-gmail');
 const dlgRules = $('dialog-rules');
 const dlgShortcuts = $('dialog-shortcuts');
+const dlgInstall = $('dialog-install');
 
 // ============================================================================
 // Utilities & Modern Web Guidance Fallbacks
@@ -1173,7 +1180,148 @@ function openGmailDialog() {
   elPrefAutoAdvance.checked = ui.autoAdvance;
   syncSettingsPickers();
   updateSqliteStatusLabel();
+  updateInstallUi();
+  const authBtn = $('btn-gmail-authorize');
+  if (authBtn) {
+    authBtn.textContent = stateObj?.gmail_connected ? 'Sync Gmail' : 'Connect Gmail';
+  }
   dlgGmail.showModal();
+}
+
+function migrateLegacyStackRuleOrder(obj) {
+  if (!obj || !Array.isArray(obj.stack_rules) || obj.stack_rules.length < 2) return false;
+  if (obj.stack_rules[0]?.id !== 'rule-new-sender') return false;
+  const [first, ...rest] = obj.stack_rules;
+  obj.stack_rules = [...rest, first];
+  return true;
+}
+
+async function syncLiveGmail(accessToken, email) {
+  const [rawThreads, sentKnown] = await Promise.all([
+    fetchRecentGmailThreads(accessToken, 35),
+    fetchSentKnownSenders(accessToken, 60).catch(() => []),
+  ]);
+  const mergedKnown = Array.from(
+    new Set([...(sentKnown || []), ...(rawThreads.knownSenders || [])])
+  );
+  dispatchAction({
+    kind: 'import_gmail',
+    account_email: email,
+    known_senders: mergedKnown,
+    gmail_threads: rawThreads,
+  });
+}
+
+// ============================================================================
+// Progressive Web App (Install as App when opened in a browser)
+// ============================================================================
+function isInstalledPwa() {
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    window.matchMedia('(display-mode: minimal-ui)').matches ||
+    window.matchMedia('(display-mode: window-controls-overlay)').matches ||
+    window.navigator.standalone === true
+  );
+}
+
+function isInstallBannerDismissed() {
+  try { return localStorage.getItem(PREF_INSTALL_DISMISSED_KEY) === '1'; } catch { return false; }
+}
+
+function updateInstallUi() {
+  const installed = isInstalledPwa();
+  if (elInstallPwaBtn) {
+    elInstallPwaBtn.hidden = installed || isInstallBannerDismissed();
+  }
+  if (elPrefInstallRow) elPrefInstallRow.hidden = installed;
+  if (elPrefInstallDivider) elPrefInstallDivider.hidden = installed;
+}
+
+function renderInstallGuide() {
+  const lead = $('install-guide-lead');
+  const steps = $('install-guide-steps');
+  if (!lead || !steps) return;
+
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isSafari = /^((?!chrome|android|crios|fxios|edgios).)*safari/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+  const isFirefox = /Firefox/i.test(ua);
+
+  if (isIOS) {
+    lead.textContent = 'Add Sift to your Home Screen so it opens full-screen without browser bars.';
+    steps.innerHTML = `
+      <li>Tap the <strong>Share</strong> button in Safari’s toolbar.</li>
+      <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+      <li>Tap <strong>Add</strong> — Sift will open like a native app.</li>
+    `;
+  } else if (isSafari) {
+    lead.textContent = 'Install Sift as a standalone desktop web app on macOS.';
+    steps.innerHTML = `
+      <li>In Safari’s menu bar, choose <strong>File → Add to Dock…</strong> (or click the <strong>Share</strong> button).</li>
+      <li>Confirm <strong>Add</strong> to pin Sift to your Dock in its own window.</li>
+    `;
+  } else if (isAndroid) {
+    lead.textContent = 'Install Sift to your home screen for full-screen email and offline SQLite cache.';
+    steps.innerHTML = `
+      <li>Tap the browser menu (<strong>⋮</strong>) in the top corner.</li>
+      <li>Tap <strong>Install app</strong> or <strong>Add to Home screen</strong>.</li>
+    `;
+  } else if (isFirefox) {
+    lead.textContent = 'Firefox desktop does not expose one-click PWA install yet.';
+    steps.innerHTML = `
+      <li>Open <strong>${esc(window.location.href)}</strong> in Chrome, Edge, Arc, Brave, or Safari to install Sift as a standalone app.</li>
+      <li>Or bookmark this tab — your local SQLite cache still works offline in Firefox.</li>
+    `;
+  } else {
+    lead.textContent = 'Install Sift in its own window with offline SQLite cache.';
+    steps.innerHTML = `
+      <li>Click the <strong>Install</strong> icon on the right edge of your browser’s address bar.</li>
+      <li>Or open the browser menu (<strong>⋮</strong>) and choose <strong>Cast, save, and share → Install Sift</strong>.</li>
+    `;
+  }
+}
+
+async function triggerInstallPwa() {
+  if (isInstalledPwa()) {
+    updateInstallUi();
+    return;
+  }
+  if (deferredInstallPrompt) {
+    const promptEvent = deferredInstallPrompt;
+    deferredInstallPrompt = null;
+    try {
+      await promptEvent.prompt();
+      const choice = await promptEvent.userChoice;
+      if (choice?.outcome === 'accepted') {
+        updateInstallUi();
+        showToast('Sift installed', false);
+      }
+      return;
+    } catch {
+      // Fall back to instructions modal if prompt fails
+    }
+  }
+  renderInstallGuide();
+  if (dlgInstall && !dlgInstall.open) dlgInstall.showModal();
+}
+
+function setupPwaInstall() {
+  updateInstallUi();
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    updateInstallUi();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    updateInstallUi();
+    showToast('Sift installed as an app', false);
+  });
+  const standaloneMq = window.matchMedia('(display-mode: standalone)');
+  if (standaloneMq.addEventListener) {
+    standaloneMq.addEventListener('change', updateInstallUi);
+  }
 }
 
 function moveFocus(delta) {
@@ -1201,6 +1349,16 @@ function wireEvents() {
   $('btn-pref-pinned').addEventListener('click', () => { closeModal(dlgGmail); setSection('pinned'); });
   $('btn-pref-sent').addEventListener('click', () => { closeModal(dlgGmail); setSection('sent'); });
   $('btn-open-onboarding').addEventListener('click', () => { closeModal(dlgGmail); openOnboarding(1); });
+  if (elInstallPwaBtn) elInstallPwaBtn.addEventListener('click', triggerInstallPwa);
+  $('btn-pref-install-pwa')?.addEventListener('click', () => {
+    closeModal(dlgGmail);
+    triggerInstallPwa();
+  });
+  $('btn-install-dismiss')?.addEventListener('click', () => {
+    try { localStorage.setItem(PREF_INSTALL_DISMISSED_KEY, '1'); } catch {}
+    updateInstallUi();
+    closeModal(dlgInstall);
+  });
 
   // Onboarding sequence
   $('btn-onboarding-next').addEventListener('click', () => showOnboardingStep(2));
@@ -1231,10 +1389,9 @@ function wireEvents() {
     btn.textContent = 'Connecting…';
     try {
       const { accessToken, email } = await authorizeGmail(clientId);
-      const rawThreads = await fetchRecentGmailThreads(accessToken, 35);
       markOnboarded();
       closeModal(dlgOnboarding);
-      dispatchAction({ kind: 'import_gmail', account_email: email, gmail_threads: rawThreads });
+      await syncLiveGmail(accessToken, email);
     } catch (err) {
       errEl.textContent = err?.message || 'Unable to authorize Gmail.';
       errEl.hidden = false;
@@ -1489,18 +1646,27 @@ function wireEvents() {
     const btn = $('btn-gmail-authorize');
     errEl.hidden = true;
     btn.disabled = true;
-    btn.textContent = 'Connecting…';
+    btn.textContent = stateObj?.gmail_connected ? 'Syncing…' : 'Connecting…';
     try {
+      const sess = getSavedSession();
+      if (stateObj?.gmail_connected && sess.accessToken && sess.email) {
+        try {
+          closeModal(dlgGmail);
+          await syncLiveGmail(sess.accessToken, sess.email);
+          return;
+        } catch {
+          // Token expired; fall through to fresh OAuth popup
+        }
+      }
       const { accessToken, email } = await authorizeGmail(clientId);
-      const rawThreads = await fetchRecentGmailThreads(accessToken, 35);
       closeModal(dlgGmail);
-      dispatchAction({ kind: 'import_gmail', account_email: email, gmail_threads: rawThreads });
+      await syncLiveGmail(accessToken, email);
     } catch (err) {
       errEl.textContent = err?.message || 'Unable to authorize Gmail.';
       errEl.hidden = false;
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Connect Gmail';
+      btn.textContent = stateObj?.gmail_connected ? 'Sync Gmail' : 'Connect Gmail';
     }
   });
 
@@ -1773,6 +1939,7 @@ function setupSwipeEngine() {
 async function boot() {
   setupDialogFallbacks();
   setupSwipeEngine();
+  setupPwaInstall();
   wireEvents();
 
   try {
@@ -1787,7 +1954,12 @@ async function boot() {
     if (saved) {
       try {
         stateObj = JSON.parse(saved);
-        stateJson = saved;
+        if (migrateLegacyStackRuleOrder(stateObj)) {
+          stateJson = JSON.stringify(stateObj);
+          persistState();
+        } else {
+          stateJson = saved;
+        }
       } catch {
         saved = null;
       }

@@ -177,8 +177,51 @@ export async function authorizeGmail(clientId) {
   return { accessToken: token, email: profile.emailAddress || '' };
 }
 
+function extractEmailsFromHeader(raw) {
+  if (!raw) return [];
+  const matches = String(raw).match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+  return matches.map((m) => m.toLowerCase());
+}
+
 /**
- * Fetch recent Gmail messages and normalize them into Blood `GmailRawThread` objects.
+ * Fetch recipients from the user's recent Sent mail so people they have already
+ * corresponded with are recognized as known senders rather than New senders.
+ */
+export async function fetchSentKnownSenders(accessToken, maxResults = 60) {
+  try {
+    const listRes = await fetch(`${GMAIL_API_BASE}/messages?maxResults=${maxResults}&q=in:sent`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!listRes.ok) return [];
+    const listData = await listRes.json();
+    const refs = listData.messages || [];
+
+    const known = new Set();
+    await Promise.all(
+      refs.slice(0, maxResults).map(async (ref) => {
+        const res = await fetch(
+          `${GMAIL_API_BASE}/messages/${encodeURIComponent(ref.id)}?format=metadata&metadataHeaders=To&metadataHeaders=Cc`,
+          { headers: { Authorization: `Bearer ${accessToken}` } }
+        );
+        if (!res.ok) return;
+        const msg = await res.json();
+        for (const h of msg.payload?.headers || []) {
+          const name = h.name?.toLowerCase();
+          if (name === 'to' || name === 'cc') {
+            for (const addr of extractEmailsFromHeader(h.value)) known.add(addr);
+          }
+        }
+      })
+    );
+    return Array.from(known);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetch recent Gmail threads and normalize them into Blood `GmailRawThread` objects.
+ * Also returns senders from multi-message / replied threads as known senders.
  */
 export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
   const listRes = await fetch(`${GMAIL_API_BASE}/threads?maxResults=${maxResults}&q=in:inbox`, {
@@ -189,6 +232,8 @@ export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
   }
   const listData = await listRes.json();
   const refs = listData.threads || [];
+
+  const threadKnownSenders = new Set();
 
   const detailed = await Promise.all(
     refs.slice(0, maxResults).map(async (ref) => {
@@ -212,8 +257,17 @@ export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
 
       // Aggregate labelIds across all messages in the thread
       const labelSet = new Set();
+      let hasSentByMe = false;
       for (const m of msgs) {
-        for (const l of m.labelIds || []) labelSet.add(l);
+        for (const l of m.labelIds || []) {
+          labelSet.add(l);
+          if (l === 'SENT') hasSentByMe = true;
+        }
+      }
+
+      // Ongoing multi-message threads or threads we replied in are known correspondents
+      if ((msgs.length > 1 || hasSentByMe) && from.email) {
+        threadKnownSenders.add(from.email.toLowerCase());
       }
 
       return {
@@ -233,7 +287,9 @@ export async function fetchRecentGmailThreads(accessToken, maxResults = 35) {
     })
   );
 
-  return detailed.filter(Boolean);
+  const threads = detailed.filter(Boolean);
+  threads.knownSenders = Array.from(threadKnownSenders);
+  return threads;
 }
 
 function encodeBase64UrlUtf8(text) {
