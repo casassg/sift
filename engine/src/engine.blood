@@ -1,0 +1,1084 @@
+namespace sift
+
+/// Estimate reading time in seconds for a thread (~220 words per minute).
+pub fn estimate_read_secs(messages: [Message]) -> u64 {
+    let words: u64 = 0
+    for m in messages {
+        let in_word = false
+        for i in 0..m.body.len() {
+            let b = m.body.byte(i)
+            let is_ws = b == 32 || b == 10 || b == 13 || b == 9
+            if !is_ws && !in_word {
+                words += 1
+                in_word = true
+            } else if is_ws {
+                in_word = false
+            }
+        }
+    }
+    let secs = (words * 60) / 220
+    if secs < 15 { 15 } else { secs }
+}
+
+priv fn list_contains_ci(xs: [str], target: str) -> bool {
+    let needle = to_ascii_lower(target)
+    for x in xs {
+        if to_ascii_lower(x) == needle { return true }
+    }
+    false
+}
+
+priv fn push_undo(mut state: AppState, label: str) {
+    let snap = UndoSnapshot {
+        label: label.clone()
+        cleared_today: state.cleared_today
+        threads: state.threads.clone()
+        known_senders: state.known_senders.clone()
+        muted_senders: state.muted_senders.clone()
+    }
+    state.undo_stack.push(move snap)
+    if state.undo_stack.len() > 25 {
+        let trimmed: Vec<UndoSnapshot> = []
+        let start = state.undo_stack.len() - 25
+        for i in start..state.undo_stack.len() {
+            if state.undo_stack.get_cloned(i) is .Some(item) {
+                trimmed.push(move item)
+            }
+        }
+        state.undo_stack = move trimmed
+    }
+}
+
+priv fn make_snippet(body: str) -> str {
+    let trimmed = body.trim().replace("\n", " ")
+    if trimmed.len() <= 120 { return trimmed }
+    let cut = trimmed.floor_char_boundary(117)
+    "${trimmed[0..cut]}..."
+}
+
+priv fn thread_matches_query(t: Thread, q: str) -> bool {
+    if q.is_empty() { return true }
+    if contains_ci(t.subject, q) { return true }
+    if contains_ci(t.sender_name, q) { return true }
+    if contains_ci(t.sender_email, q) { return true }
+    if contains_ci(t.snippet, q) { return true }
+    for m in t.messages {
+        if contains_ci(m.body, q) { return true }
+    }
+    false
+}
+
+priv fn enrich_thread(t: Thread) -> Thread {
+    let copy = t.clone()
+    copy.read_secs = estimate_read_secs(copy.messages.view_of())
+    move copy
+}
+
+priv fn is_stack_expanded(expanded: [str], stack_id: str) -> bool {
+    for id in expanded {
+        if id == stack_id { return true }
+    }
+    false
+}
+
+priv fn build_sender_summary(threads: [Thread]) -> str {
+    let names: Vec<str> = []
+    for t in threads {
+        let already = false
+        for existing in names {
+            if existing == t.sender_name { already = true }
+        }
+        if !already && names.len() < 3 {
+            names.push(t.sender_name.clone())
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn build_subject_summary(threads: [Thread]) -> str {
+    let parts: Vec<str> = []
+    for t in threads {
+        if parts.len() < 2 {
+            parts.push(t.subject.clone())
+        }
+    }
+    std.text.join(parts, " / ")
+}
+
+priv fn id_in_list(ids: [str], target: str) -> bool {
+    for id in ids {
+        if id == target { return true }
+    }
+    false
+}
+
+/// Core pure Blood state reducer. Every UI, keyboard, Stack Rule, or Gmail action flows through here.
+pub fn apply_action(move state: AppState, action: Action) -> DispatchResult {
+    let s = move state
+    if s.stack_rules.is_empty() {
+        s.stack_rules = default_stack_rules()
+    }
+    let toast = ""
+    let focus_id = ""
+
+    if action.kind == "toggle_done" || action.kind == "mark_done" || action.kind == "mark_inbox" {
+        let found = false
+        let going_done = true
+        for t in s.threads {
+            if t.id == action.thread_id {
+                found = true
+                if action.kind == "mark_done" {
+                    going_done = true
+                } else if action.kind == "mark_inbox" {
+                    going_done = false
+                } else {
+                    going_done = t.status != "done"
+                }
+            }
+        }
+        if found {
+            let undo_lbl = if going_done { "Marked done" } else { "Moved to Inbox" }
+            push_undo(mut s, undo_lbl)
+            for t in mut s.threads {
+                if t.id == action.thread_id {
+                    if going_done {
+                        t.status = "done"
+                        t.pinned = false
+                        t.waiting_on = false
+                        t.snooze_until_ms = 0
+                        t.snooze_label = ""
+                        s.cleared_today += 1
+                    } else {
+                        t.status = "inbox"
+                        t.snooze_until_ms = 0
+                        t.snooze_label = ""
+                    }
+                }
+            }
+            toast = undo_lbl
+        }
+    } else if action.kind == "clear_stack" {
+        let count: u64 = 0
+        for t in s.threads {
+            if t.status == "inbox" && !t.pinned && id_in_list(action.thread_ids.view_of(), t.id) {
+                count += 1
+            }
+        }
+        if count > 0 {
+            let lbl = if action.stack_label.is_empty() { "stack" } else { action.stack_label.clone() }
+            let msg = "Cleared $count from $lbl"
+            push_undo(mut s, msg)
+            for t in mut s.threads {
+                if t.status == "inbox" && !t.pinned && id_in_list(action.thread_ids.view_of(), t.id) {
+                    t.status = "done"
+                    t.waiting_on = false
+                    s.cleared_today += 1
+                }
+            }
+            toast = msg
+        }
+    } else if action.kind == "snooze_many" {
+        let count: u64 = 0
+        for t in s.threads {
+            if t.status == "inbox" && id_in_list(action.thread_ids.view_of(), t.id) {
+                count += 1
+            }
+        }
+        if count > 0 {
+            let lbl = if action.stack_label.is_empty() { "selection" } else { action.stack_label.clone() }
+            let until = if action.snooze_label.is_empty() { "Tomorrow, 8:00 AM" } else { action.snooze_label.clone() }
+            let msg = "Snoozed $count from $lbl until $until"
+            push_undo(mut s, msg)
+            for t in mut s.threads {
+                if t.status == "inbox" && id_in_list(action.thread_ids.view_of(), t.id) {
+                    t.status = "snoozed"
+                    t.pinned = false
+                    t.waiting_on = false
+                    t.snooze_label = until.clone()
+                    t.snooze_until_ms = action.snooze_until_ms
+                    s.cleared_today += 1
+                }
+            }
+            toast = msg
+        }
+    } else if action.kind == "approve_sender" {
+        let addr = action.sender_email.trim()
+        if !addr.is_empty() {
+            push_undo(mut s, "Allowed $addr")
+            if !list_contains_ci(s.known_senders.view_of(), addr) {
+                s.known_senders.push(addr.clone())
+            }
+            let next_muted: Vec<str> = []
+            let low = to_ascii_lower(addr)
+            for m in move s.muted_senders {
+                if to_ascii_lower(m) != low { next_muted.push(move m) }
+            }
+            s.muted_senders = move next_muted
+            toast = "Allowed $addr into Inbox"
+        }
+    } else if action.kind == "mute_sender" || action.kind == "unsubscribe_sender" {
+        let addr = action.sender_email.trim()
+        if !addr.is_empty() {
+            let verb = if action.kind == "unsubscribe_sender" { "Unsubscribed from" } else { "Muted" }
+            let msg = "$verb $addr"
+            push_undo(mut s, msg)
+            if !list_contains_ci(s.muted_senders.view_of(), addr) {
+                s.muted_senders.push(addr.clone())
+            }
+            let low = to_ascii_lower(addr)
+            for t in mut s.threads {
+                if t.status == "inbox" && to_ascii_lower(t.sender_email) == low {
+                    t.status = "done"
+                    t.pinned = false
+                    t.unread = false
+                    s.cleared_today += 1
+                }
+            }
+            toast = msg
+        }
+    } else if action.kind == "toggle_pin" {
+        let found = false
+        let next_pin = false
+        for t in s.threads {
+            if t.id == action.thread_id {
+                found = true
+                next_pin = !t.pinned
+            }
+        }
+        if found {
+            let lbl = if next_pin { "Pinned" } else { "Unpinned" }
+            push_undo(mut s, lbl)
+            for t in mut s.threads {
+                if t.id == action.thread_id {
+                    t.pinned = next_pin
+                    if next_pin {
+                        t.status = "inbox"
+                        t.waiting_on = false
+                        t.snooze_until_ms = 0
+                        t.snooze_label = ""
+                    }
+                }
+            }
+            toast = lbl
+        }
+    } else if action.kind == "toggle_waiting" {
+        let found = false
+        let next_wait = false
+        for t in s.threads {
+            if t.id == action.thread_id {
+                found = true
+                next_wait = !t.waiting_on
+            }
+        }
+        if found {
+            let lbl = if next_wait { "Moved to Waiting on" } else { "Removed from Waiting on" }
+            push_undo(mut s, lbl)
+            for t in mut s.threads {
+                if t.id == action.thread_id {
+                    t.waiting_on = next_wait
+                    if next_wait {
+                        t.status = "inbox"
+                        t.pinned = false
+                        t.snooze_until_ms = 0
+                        t.snooze_label = ""
+                    }
+                }
+            }
+            toast = lbl
+        }
+    } else if action.kind == "snooze_thread" {
+        let found = false
+        for t in s.threads {
+            if t.id == action.thread_id { found = true }
+        }
+        if found {
+            let lbl = if action.snooze_label.is_empty() { "Tomorrow, 8:00 AM" } else { action.snooze_label.clone() }
+            let msg = "Snoozed until $lbl"
+            push_undo(mut s, msg)
+            for t in mut s.threads {
+                if t.id == action.thread_id {
+                    t.status = "snoozed"
+                    t.pinned = false
+                    t.waiting_on = false
+                    t.snooze_label = lbl.clone()
+                    t.snooze_until_ms = action.snooze_until_ms
+                    s.cleared_today += 1
+                }
+            }
+            toast = msg
+        }
+    } else if action.kind == "unsnooze_thread" {
+        let found = false
+        for t in s.threads {
+            if t.id == action.thread_id { found = true }
+        }
+        if found {
+            push_undo(mut s, "Moved to Inbox")
+            for t in mut s.threads {
+                if t.id == action.thread_id {
+                    t.status = "inbox"
+                    t.snooze_label = ""
+                    t.snooze_until_ms = 0
+                    t.day_group = "Today"
+                }
+            }
+            toast = "Moved to Inbox"
+        }
+    } else if action.kind == "open_thread" {
+        let sender_to_accept = ""
+        let sender_display = ""
+        for t in s.threads {
+            if t.id == action.thread_id {
+                if !t.sent_by_me && !t.sender_email.is_empty() && !list_contains_ci(s.known_senders.view_of(), t.sender_email) {
+                    sender_to_accept = t.sender_email.clone()
+                    sender_display = if t.sender_name.is_empty() { t.sender_email.clone() } else { t.sender_name.clone() }
+                }
+            }
+        }
+        if !sender_to_accept.is_empty() {
+            let msg = "Accepted $sender_display"
+            push_undo(mut s, msg)
+            s.known_senders.push(sender_to_accept.clone())
+            let next_muted: Vec<str> = []
+            let low = to_ascii_lower(sender_to_accept)
+            for m in move s.muted_senders {
+                if to_ascii_lower(m) != low { next_muted.push(move m) }
+            }
+            s.muted_senders = move next_muted
+            toast = msg
+        }
+        for t in mut s.threads {
+            if t.id == action.thread_id { t.unread = false }
+        }
+    } else if action.kind == "mark_read" {
+        for t in mut s.threads {
+            if t.id == action.thread_id { t.unread = false }
+        }
+    } else if action.kind == "mark_unread" {
+        for t in mut s.threads {
+            if t.id == action.thread_id {
+                t.unread = true
+                toast = "Marked unread"
+            }
+        }
+    } else if action.kind == "toggle_unread" {
+        for t in mut s.threads {
+            if t.id == action.thread_id {
+                t.unread = !t.unread
+                toast = if t.unread { "Marked unread" } else { "Marked read" }
+            }
+        }
+    } else if action.kind == "reply_thread" || action.kind == "reply_and_done" || action.kind == "reply_and_wait" {
+        let clean_body = action.body.trim()
+        let also_done = action.kind == "reply_and_done"
+        let also_wait = action.kind == "reply_and_wait"
+        if !clean_body.is_empty() {
+            if also_done { push_undo(mut s, "Sent and marked done") }
+            else if also_wait { push_undo(mut s, "Sent and moved to Waiting on") }
+            let next_num = s.next_id
+            s.next_id += 1
+            let now_ms = if action.now_ms > 0 { action.now_ms } else { 1798432000000 }
+            for t in mut s.threads {
+                if t.id == action.thread_id {
+                    let reply = Message {
+                        id: "m-$next_num"
+                        from_name: s.account_name.clone()
+                        from_email: s.account_email.clone()
+                        to_email: t.sender_email.clone()
+                        timestamp_ms: now_ms
+                        time_label: "Just now"
+                        body: clean_body.clone()
+                        is_me: true
+                    }
+                    t.messages.push(move reply)
+                    t.snippet = make_snippet(clean_body)
+                    t.time_label = "Just now"
+                    t.day_group = "Today"
+                    t.updated_ms = now_ms
+                    t.unread = false
+                    t.sent_by_me = true
+                    t.read_secs = estimate_read_secs(t.messages.view_of())
+                    if !list_contains_ci(s.known_senders.view_of(), t.sender_email) {
+                        s.known_senders.push(t.sender_email.clone())
+                    }
+                    if also_done {
+                        t.status = "done"
+                        t.pinned = false
+                        t.waiting_on = false
+                        s.cleared_today += 1
+                        toast = "Sent and marked done"
+                    } else if also_wait {
+                        t.status = "inbox"
+                        t.pinned = false
+                        t.waiting_on = true
+                        toast = "Sent and moved to Waiting on"
+                    } else {
+                        focus_id = t.id.clone()
+                        toast = "Reply sent"
+                    }
+                }
+            }
+        }
+    } else if action.kind == "compose_thread" {
+        let to_addr = action.to_email.trim()
+        let subj = if action.subject.trim().is_empty() { "(no subject)" } else { action.subject.trim() }
+        let body_txt = action.body.trim()
+        if !to_addr.is_empty() && !body_txt.is_empty() {
+            let next_num = s.next_id
+            s.next_id += 1
+            let tid = "t-sent-$next_num"
+            let now_ms = if action.now_ms > 0 { action.now_ms } else { 1798432500000 }
+            if !list_contains_ci(s.known_senders.view_of(), to_addr) {
+                s.known_senders.push(to_addr.clone())
+            }
+            let msg = Message {
+                id: "m-$next_num"
+                from_name: s.account_name.clone()
+                from_email: s.account_email.clone()
+                to_email: to_addr.clone()
+                timestamp_ms: now_ms
+                time_label: "Just now"
+                body: body_txt.clone()
+                is_me: true
+            }
+            let thread = Thread {
+                id: tid.clone()
+                subject: subj
+                sender_name: to_addr.clone()
+                sender_email: to_addr
+                snippet: make_snippet(body_txt)
+                bundle: "primary"
+                status: "done"
+                sent_by_me: true
+                updated_ms: now_ms
+                time_label: "Just now"
+                day_group: "Today"
+                read_secs: 15
+                labels: ["SENT"]
+                messages: [move msg]
+            }
+            let updated: Vec<Thread> = [move thread]
+            for existing in move s.threads { updated.push(move existing) }
+            s.threads = move updated
+            focus_id = tid
+            toast = "Message sent"
+        }
+    } else if action.kind == "toggle_stack_rule" {
+        for r in mut s.stack_rules {
+            if r.id == action.rule_id {
+                r.enabled = !r.enabled
+                toast = if r.enabled { "${r.name} stack enabled" } else { "${r.name} stack paused" }
+            }
+        }
+    } else if action.kind == "save_stack_rule" {
+        if action.rule is .Some(incoming) {
+            let updated_existing = false
+            for r in mut s.stack_rules {
+                if !incoming.id.is_empty() && r.id == incoming.id {
+                    r.name = if incoming.name.trim().is_empty() { r.name.clone() } else { incoming.name.trim() }
+                    r.description = incoming.description.trim()
+                    r.enabled = incoming.enabled
+                    r.window_days = incoming.window_days
+                    r.min_count = if incoming.min_count == 0 { 1 } else { incoming.min_count }
+                    r.match_sender = incoming.match_sender.trim()
+                    r.match_subject = incoming.match_subject.trim()
+                    r.require_unsubscribe = incoming.require_unsubscribe
+                    updated_existing = true
+                    toast = "Saved ${r.name} rule"
+                }
+            }
+            if !updated_existing {
+                let next_num = s.next_id
+                s.next_id += 1
+                let clean_name = if incoming.name.trim().is_empty() { "Custom stack" } else { incoming.name.trim() }
+                let new_rule = StackRule {
+                    id: "rule-custom-$next_num"
+                    kind: if incoming.kind.is_empty() { "custom" } else { incoming.kind.clone() }
+                    name: clean_name.clone()
+                    description: incoming.description.trim()
+                    enabled: incoming.enabled
+                    window_days: incoming.window_days
+                    min_count: if incoming.min_count == 0 { 1 } else { incoming.min_count }
+                    match_sender: incoming.match_sender.trim()
+                    match_subject: incoming.match_subject.trim()
+                    require_unsubscribe: incoming.require_unsubscribe
+                    builtin: false
+                }
+                s.stack_rules.push(move new_rule)
+                toast = "Created $clean_name stack rule"
+            }
+        }
+    } else if action.kind == "delete_stack_rule" {
+        let kept: Vec<StackRule> = []
+        let deleted_name = ""
+        for r in move s.stack_rules {
+            if r.id == action.rule_id && !r.builtin {
+                deleted_name = r.name.clone()
+            } else {
+                kept.push(move r)
+            }
+        }
+        s.stack_rules = move kept
+        if !deleted_name.is_empty() {
+            toast = "Removed $deleted_name rule"
+        }
+    } else if action.kind == "reset_stack_rules" {
+        s.stack_rules = default_stack_rules()
+        toast = "Restored default stack rules"
+    } else if action.kind == "undo" {
+        let popped = try s.undo_stack.pop()
+        if popped is .Ok(snap) {
+            s.threads = move snap.threads
+            s.cleared_today = snap.cleared_today
+            s.known_senders = move snap.known_senders
+            s.muted_senders = move snap.muted_senders
+            toast = "Undid ${snap.label}"
+        } else {
+            toast = "Nothing to undo"
+        }
+    } else if action.kind == "wake_snoozed" {
+        let woken: u64 = 0
+        for t in mut s.threads {
+            if t.status == "snoozed" && t.snooze_until_ms > 0 && action.now_ms >= t.snooze_until_ms {
+                t.status = "inbox"
+                t.snooze_until_ms = 0
+                t.snooze_label = ""
+                t.day_group = "Today"
+                woken += 1
+            }
+        }
+        if woken > 0 {
+            toast = "$woken snoozed item(s) returned to Inbox"
+        }
+    } else if action.kind == "import_gmail" {
+        let imported: u64 = 0
+        let merged: Vec<Thread> = []
+        for raw in action.gmail_threads {
+            let th = gmail_to_thread(raw)
+            merged.push(move th)
+            imported += 1
+        }
+        for existing in move s.threads {
+            let dup = false
+            for m in merged {
+                if m.id == existing.id { dup = true }
+            }
+            if !dup { merged.push(move existing) }
+        }
+        s.threads = move merged
+        if !action.account_email.is_empty() {
+            s.account_email = action.account_email.clone()
+            s.gmail_connected = true
+        }
+        toast = "Synced $imported Gmail thread(s)"
+    } else if action.kind == "reset_demo" {
+        s = build_demo_state()
+        toast = "Demo mailbox restored"
+    }
+
+    let can_undo = !s.undo_stack.is_empty()
+    DispatchResult {
+        state: move s
+        toast: toast
+        can_undo: can_undo
+        focus_thread_id: focus_id
+    }
+}
+
+priv fn custom_rule_matches(r: StackRule, t: Thread) -> bool {
+    if r.require_unsubscribe && !t.has_unsubscribe { return false }
+    let has_sender_filter = !r.match_sender.trim().is_empty()
+    let has_subject_filter = !r.match_subject.trim().is_empty()
+    if !has_sender_filter && !has_subject_filter && !r.require_unsubscribe {
+        return false
+    }
+    if has_sender_filter {
+        let sender_hit = contains_ci(t.sender_email, r.match_sender) || contains_ci(t.sender_name, r.match_sender)
+        if !sender_hit { return false }
+    }
+    if has_subject_filter {
+        let subj_hit = contains_ci(t.subject, r.match_subject) || contains_ci(t.snippet, r.match_subject)
+        if !subj_hit { return false }
+    }
+    true
+}
+
+priv fn thread_is_waiting_on(t: Thread, window_days: u64, now_ms: i64) -> bool {
+    if t.waiting_on { return true }
+    if t.messages.is_empty() { return false }
+    if t.messages.get_view(t.messages.len() - 1) is .Some(last_msg) {
+        if last_msg.is_me {
+            if window_days == 0 { return true }
+            let threshold_ms = (window_days * 86400000).to_i64()
+            if now_ms >= last_msg.timestamp_ms + threshold_ms {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate user-configurable Stack Rules over unpinned Inbox threads in Blood.
+priv fn evaluate_stacks(
+    state: AppState,
+    candidates: [Thread],
+    expanded_stacks: [str],
+    search_active: bool,
+    now_ms: i64,
+    mut stacks_out: Vec<StackGroup>,
+    mut remaining_out: Vec<Thread>,
+) {
+    let rules = if state.stack_rules.is_empty() { default_stack_rules() } else { state.stack_rules.clone() }
+    let claimed: Vec<str> = []
+
+    for rule in rules {
+        if !rule.enabled { continue }
+        let min_req = if rule.min_count == 0 { 1 } else { rule.min_count }
+
+        if rule.kind == "same_sender" {
+            let seen_senders: Vec<str> = []
+            for t in candidates {
+                if id_in_list(claimed.view_of(), t.id) { continue }
+                let low_sender = to_ascii_lower(t.sender_email)
+                if list_contains_ci(seen_senders.view_of(), low_sender) { continue }
+                seen_senders.push(low_sender.clone())
+
+                let newest_ms: i64 = 0
+                for c in candidates {
+                    if !id_in_list(claimed.view_of(), c.id) && to_ascii_lower(c.sender_email) == low_sender {
+                        if c.updated_ms > newest_ms { newest_ms = c.updated_ms }
+                    }
+                }
+                let win_ms = (rule.window_days * 86400000).to_i64()
+                let group_threads: Vec<Thread> = []
+                let unread_cnt: u64 = 0
+                let latest_time = ""
+                let latest_ms: i64 = 0
+                let latest_day = "Today"
+                let display_sender = ""
+                for c in candidates {
+                    if !id_in_list(claimed.view_of(), c.id) && to_ascii_lower(c.sender_email) == low_sender {
+                        let within = rule.window_days == 0 || (newest_ms - c.updated_ms) <= win_ms
+                        if within {
+                            if display_sender.is_empty() { display_sender = c.sender_name.clone() }
+                            if latest_time.is_empty() || c.updated_ms > latest_ms {
+                                latest_ms = c.updated_ms
+                                latest_time = c.time_label.clone()
+                                latest_day = c.day_group.clone()
+                            }
+                            if c.unread { unread_cnt += 1 }
+                            group_threads.push(c.clone())
+                        }
+                    }
+                }
+                if group_threads.len() >= min_req {
+                    for gt in group_threads { claimed.push(gt.id.clone()) }
+                    let sid = "stack-${rule.id}-$low_sender"
+                    let expanded = search_active || is_stack_expanded(expanded_stacks, sid)
+                    let sub = build_subject_summary(group_threads.view_of())
+                    stacks_out.push(StackGroup {
+                        id: sid
+                        rule_id: rule.id.clone()
+                        kind: "same_sender"
+                        title: display_sender
+                        subtitle: sub
+                        count: group_threads.len()
+                        unread_count: unread_cnt
+                        expanded: expanded
+                        latest_time: latest_time
+                        latest_ms: latest_ms
+                        day_group: latest_day
+                        threads: move group_threads
+                    })
+                }
+            }
+        } else {
+            let matched: Vec<Thread> = []
+            let unread_cnt: u64 = 0
+            let latest_time = ""
+            let latest_ms: i64 = 0
+            let latest_day = "Today"
+            for t in candidates {
+                if id_in_list(claimed.view_of(), t.id) { continue }
+                let hit = false
+                if rule.kind == "new_sender" {
+                    hit = !t.sent_by_me && !list_contains_ci(state.known_senders.view_of(), t.sender_email)
+                } else if rule.kind == "waiting_on" {
+                    hit = thread_is_waiting_on(t, rule.window_days, now_ms)
+                } else if rule.kind == "unsubscribe" {
+                    hit = t.has_unsubscribe
+                } else if rule.kind == "custom" {
+                    hit = custom_rule_matches(rule, t)
+                }
+                if hit {
+                    if latest_time.is_empty() || t.updated_ms > latest_ms {
+                        latest_ms = t.updated_ms
+                        latest_time = t.time_label.clone()
+                        latest_day = t.day_group.clone()
+                    }
+                    if t.unread { unread_cnt += 1 }
+                    matched.push(t.clone())
+                }
+            }
+            if matched.len() >= min_req {
+                for mt in matched { claimed.push(mt.id.clone()) }
+                let sid = "stack-${rule.id}"
+                let expanded = search_active || is_stack_expanded(expanded_stacks, sid)
+                let sub = build_sender_summary(matched.view_of())
+                stacks_out.push(StackGroup {
+                    id: sid
+                    rule_id: rule.id.clone()
+                    kind: rule.kind.clone()
+                    title: rule.name.clone()
+                    subtitle: sub
+                    count: matched.len()
+                    unread_count: unread_cnt
+                    expanded: expanded
+                    latest_time: latest_time
+                    latest_ms: latest_ms
+                    day_group: latest_day
+                    threads: move matched
+                })
+            }
+        }
+    }
+
+    for t in candidates {
+        if !id_in_list(claimed.view_of(), t.id) {
+            remaining_out.push(t.clone())
+        }
+    }
+}
+
+/// Compute Inbox snapshot with dynamic Stack Rules cohabitating chronologically
+/// across Pinned, Today, Yesterday, This week, and Earlier.
+pub fn build_snapshot(state: AppState, query: ViewQuery) -> ViewSnapshot {
+    let counts = SectionCounts {}
+    let total_read_secs: u64 = 0
+    let rules = if state.stack_rules.is_empty() { default_stack_rules() } else { state.stack_rules.clone() }
+
+    for rule in rules {
+        if rule.enabled { counts.active_rules += 1 }
+    }
+
+    for t in state.threads {
+        if t.status == "inbox" {
+            counts.inbox += 1
+            if t.unread { counts.unread += 1 }
+            if t.pinned { counts.pinned += 1 }
+            total_read_secs += estimate_read_secs(t.messages.view_of())
+        } else if t.status == "snoozed" {
+            counts.snoozed += 1
+        } else if t.status == "done" {
+            counts.done += 1
+        }
+        if t.sent_by_me {
+            counts.sent += 1
+        }
+    }
+
+    let q = query.search.trim()
+    let pinned_threads: Vec<Thread> = []
+    let stacks: Vec<StackGroup> = []
+    let today_threads: Vec<Thread> = []
+    let yesterday_threads: Vec<Thread> = []
+    let this_week_threads: Vec<Thread> = []
+    let earlier_threads: Vec<Thread> = []
+    let today_entries: Vec<StreamEntry> = []
+    let yesterday_entries: Vec<StreamEntry> = []
+    let this_week_entries: Vec<StreamEntry> = []
+    let earlier_entries: Vec<StreamEntry> = []
+    let flat_threads: Vec<Thread> = []
+
+    if query.section == "inbox" {
+        let unpinned_inbox: Vec<Thread> = []
+        for t in state.threads {
+            if t.status == "inbox" && thread_matches_query(t, q) {
+                let enriched = enrich_thread(t)
+                if enriched.pinned {
+                    pinned_threads.push(move enriched)
+                } else if !query.pinned_only {
+                    unpinned_inbox.push(move enriched)
+                }
+            }
+        }
+        pinned_threads.sort_by { (a: Thread, b: Thread) -> Ordering => b.updated_ms.cmp(a.updated_ms) }
+        unpinned_inbox.sort_by { (a: Thread, b: Thread) -> Ordering => b.updated_ms.cmp(a.updated_ms) }
+
+        if !query.pinned_only {
+            let now_ms = if query.now_ms > 0 { query.now_ms } else { 1798432000000 }
+            let remaining: Vec<Thread> = []
+            evaluate_stacks(
+                state,
+                unpinned_inbox.view_of(),
+                query.expanded_stacks.view_of(),
+                !q.is_empty(),
+                now_ms,
+                mut stacks,
+                mut remaining,
+            )
+            stacks.sort_by { (a: StackGroup, b: StackGroup) -> Ordering => b.latest_ms.cmp(a.latest_ms) }
+
+            for st in stacks {
+                let entry = StreamEntry {
+                    kind: "stack"
+                    sort_ms: st.latest_ms
+                    day_group: st.day_group.clone()
+                    stack: .Some(st.clone())
+                }
+                if st.day_group == "Today" {
+                    today_entries.push(move entry)
+                } else if st.day_group == "Yesterday" {
+                    yesterday_entries.push(move entry)
+                } else if st.day_group == "This week" {
+                    this_week_entries.push(move entry)
+                } else {
+                    earlier_entries.push(move entry)
+                }
+            }
+
+            for t in move remaining {
+                let day = t.day_group.clone()
+                let entry = StreamEntry {
+                    kind: "thread"
+                    sort_ms: t.updated_ms
+                    day_group: day.clone()
+                    thread: .Some(t.clone())
+                }
+                if day == "Today" {
+                    today_threads.push(move t)
+                    today_entries.push(move entry)
+                } else if day == "Yesterday" {
+                    yesterday_threads.push(move t)
+                    yesterday_entries.push(move entry)
+                } else if day == "This week" {
+                    this_week_threads.push(move t)
+                    this_week_entries.push(move entry)
+                } else {
+                    earlier_threads.push(move t)
+                    earlier_entries.push(move entry)
+                }
+            }
+
+            today_entries.sort_by { (a: StreamEntry, b: StreamEntry) -> Ordering => b.sort_ms.cmp(a.sort_ms) }
+            yesterday_entries.sort_by { (a: StreamEntry, b: StreamEntry) -> Ordering => b.sort_ms.cmp(a.sort_ms) }
+            this_week_entries.sort_by { (a: StreamEntry, b: StreamEntry) -> Ordering => b.sort_ms.cmp(a.sort_ms) }
+            earlier_entries.sort_by { (a: StreamEntry, b: StreamEntry) -> Ordering => b.sort_ms.cmp(a.sort_ms) }
+        }
+    } else if query.section == "pinned" {
+        for t in state.threads {
+            if t.status == "inbox" && t.pinned && thread_matches_query(t, q) { flat_threads.push(enrich_thread(t)) }
+        }
+        flat_threads.sort_by { (a: Thread, b: Thread) -> Ordering => b.updated_ms.cmp(a.updated_ms) }
+    } else if query.section == "snoozed" {
+        for t in state.threads {
+            if t.status == "snoozed" && thread_matches_query(t, q) { flat_threads.push(enrich_thread(t)) }
+        }
+        flat_threads.sort_by { (a: Thread, b: Thread) -> Ordering => b.updated_ms.cmp(a.updated_ms) }
+    } else if query.section == "done" {
+        for t in state.threads {
+            if t.status == "done" && thread_matches_query(t, q) { flat_threads.push(enrich_thread(t)) }
+        }
+        flat_threads.sort_by { (a: Thread, b: Thread) -> Ordering => b.updated_ms.cmp(a.updated_ms) }
+    } else if query.section == "sent" {
+        for t in state.threads {
+            if t.sent_by_me && thread_matches_query(t, q) { flat_threads.push(enrich_thread(t)) }
+        }
+        flat_threads.sort_by { (a: Thread, b: Thread) -> Ordering => b.updated_ms.cmp(a.updated_ms) }
+    }
+
+    let is_zero = query.section == "inbox" && q.is_empty() &&
+        pinned_threads.is_empty() && today_entries.is_empty() &&
+        yesterday_entries.is_empty() && this_week_entries.is_empty() && earlier_entries.is_empty()
+
+    let undo_label = ""
+    let can_undo = !state.undo_stack.is_empty()
+    if can_undo {
+        if state.undo_stack.get_view(state.undo_stack.len() - 1) is .Some(top) {
+            undo_label = top.label.clone()
+        }
+    }
+
+    ViewSnapshot {
+        section: query.section.clone()
+        search: q
+        pinned_only: query.pinned_only
+        counts: counts
+        cleared_today: state.cleared_today
+        total_inbox_read_secs: total_read_secs
+        pinned_threads: move pinned_threads
+        stacks: move stacks
+        today_threads: move today_threads
+        yesterday_threads: move yesterday_threads
+        this_week_threads: move this_week_threads
+        earlier_threads: move earlier_threads
+        today_entries: move today_entries
+        yesterday_entries: move yesterday_entries
+        this_week_entries: move this_week_entries
+        earlier_entries: move earlier_entries
+        flat_threads: move flat_threads
+        stack_rules: move rules
+        is_inbox_zero: is_zero
+        undo_label: undo_label
+        can_undo: can_undo
+    }
+}
+
+priv struct CmdDraft {
+    id: str
+    title: str
+    subtitle: str
+    shortcut: str
+    category: str
+    action_kind: str
+    target_id: str = ""
+    boost: u64 = 0
+}
+
+priv fn score_match(title: str, subtitle: str, q: str) -> u64 {
+    if q.is_empty() { return 50 }
+    let t = to_ascii_lower(title)
+    let sub = to_ascii_lower(subtitle)
+    let ql = to_ascii_lower(q)
+    if t == ql { return 100 }
+    if t.starts_with(ql) { return 85 }
+    if t.contains(ql) { return 70 }
+    if sub.contains(ql) { return 45 }
+    0
+}
+
+priv fn maybe_push_cmd(mut list: Vec<CommandItem>, q: str, draft: CmdDraft) {
+    let sc = score_match(draft.title, draft.subtitle, q)
+    if sc > 0 {
+        list.push(CommandItem {
+            id: draft.id.clone()
+            title: draft.title.clone()
+            subtitle: draft.subtitle.clone()
+            shortcut: draft.shortcut.clone()
+            category: draft.category.clone()
+            action_kind: draft.action_kind.clone()
+            target_id: draft.target_id.clone()
+            score: sc + draft.boost
+        })
+    }
+}
+
+/// Power the Cmd+K command palette directly in Blood WebAssembly.
+pub fn search_commands(state: AppState, query: CommandQuery) -> Vec<CommandItem> {
+    let q = query.query.trim()
+    let items: Vec<CommandItem> = []
+
+    if !query.selected_thread_id.is_empty() {
+        for t in state.threads {
+            if t.id == query.selected_thread_id {
+                let done_title = if t.status == "done" { "Move to Inbox" } else { "Mark Done" }
+                maybe_push_cmd(mut items, q, CmdDraft {
+                    id: "cmd-done", title: done_title, subtitle: t.subject.clone(),
+                    shortcut: "E", category: "Thread", action_kind: "toggle_done", target_id: t.id.clone(), boost: 25
+                })
+                let pin_title = if t.pinned { "Unpin Thread" } else { "Pin to Top" }
+                maybe_push_cmd(mut items, q, CmdDraft {
+                    id: "cmd-pin", title: pin_title, subtitle: t.subject.clone(),
+                    shortcut: "S", category: "Thread", action_kind: "toggle_pin", target_id: t.id.clone(), boost: 24
+                })
+                maybe_push_cmd(mut items, q, CmdDraft {
+                    id: "cmd-snooze", title: "Snooze Thread", subtitle: t.subject.clone(),
+                    shortcut: "B", category: "Thread", action_kind: "open_snooze", target_id: t.id.clone(), boost: 23
+                })
+                let wait_title = if t.waiting_on { "Remove from Waiting on" } else { "Move to Waiting on" }
+                maybe_push_cmd(mut items, q, CmdDraft {
+                    id: "cmd-wait", title: wait_title, subtitle: t.subject.clone(),
+                    shortcut: "W", category: "Thread", action_kind: "toggle_waiting", target_id: t.id.clone(), boost: 22
+                })
+                maybe_push_cmd(mut items, q, CmdDraft {
+                    id: "cmd-reply", title: "Reply", subtitle: "Reply to ${t.sender_name}",
+                    shortcut: "R", category: "Thread", action_kind: "focus_reply", target_id: t.id.clone(), boost: 20
+                })
+            }
+        }
+    }
+
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "cmd-rules", title: "Manage Stack Rules", subtitle: "Customize same sender, new sender, waiting on, unsubscribe, or custom rules",
+        shortcut: "", category: "Stacks", action_kind: "open_rules", boost: 22
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "cmd-compose", title: "New Message", subtitle: "Write a new email",
+        shortcut: "C", category: "Create", action_kind: "open_compose", boost: 20
+    })
+
+    if !state.undo_stack.is_empty() {
+        if state.undo_stack.get_view(state.undo_stack.len() - 1) is .Some(top) {
+            maybe_push_cmd(mut items, q, CmdDraft {
+                id: "cmd-undo", title: "Undo ${top.label}", subtitle: "Revert last action",
+                shortcut: "Z", category: "Actions", action_kind: "undo", boost: 21
+            })
+        }
+    }
+
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "nav-inbox", title: "Go to Inbox", subtitle: "Active messages and stacks",
+        shortcut: "G I", category: "Navigate", action_kind: "goto_section", target_id: "inbox", boost: 12
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "nav-pinned", title: "Go to Pinned", subtitle: "Pinned threads",
+        shortcut: "G P", category: "Navigate", action_kind: "goto_section", target_id: "pinned", boost: 11
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "nav-snoozed", title: "Go to Snoozed", subtitle: "Messages returning later",
+        shortcut: "G B", category: "Navigate", action_kind: "goto_section", target_id: "snoozed", boost: 10
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "nav-done", title: "Go to Done", subtitle: "Completed threads",
+        shortcut: "G D", category: "Navigate", action_kind: "goto_section", target_id: "done", boost: 9
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "nav-sent", title: "Go to Sent", subtitle: "Messages you sent",
+        shortcut: "G S", category: "Navigate", action_kind: "goto_section", target_id: "sent", boost: 9
+    })
+
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "cmd-gmail", title: "Connect Gmail", subtitle: "Sync with your Google account",
+        shortcut: "", category: "Settings", action_kind: "open_gmail", boost: 8
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "cmd-theme", title: "Switch Appearance", subtitle: "Toggle light and dark theme",
+        shortcut: "", category: "Settings", action_kind: "toggle_theme", boost: 7
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "cmd-shortcuts", title: "Keyboard Shortcuts", subtitle: "View Gmail and triage shortcuts",
+        shortcut: "?", category: "Settings", action_kind: "open_shortcuts", boost: 7
+    })
+    maybe_push_cmd(mut items, q, CmdDraft {
+        id: "cmd-reset", title: "Restore Demo Mailbox", subtitle: "Reset sample messages and stack rules",
+        shortcut: "", category: "Settings", action_kind: "reset_demo", boost: 5
+    })
+
+    if !q.is_empty() {
+        let added_threads: u64 = 0
+        for t in state.threads {
+            if added_threads < 6 {
+                let sc = score_match(t.subject, "${t.sender_name} ${t.snippet}", q)
+                if sc > 0 {
+                    items.push(CommandItem {
+                        id: "jump-${t.id}"
+                        title: t.subject.clone()
+                        subtitle: "${t.sender_name}, ${t.time_label}"
+                        shortcut: "↵"
+                        category: "Threads"
+                        action_kind: "open_thread"
+                        target_id: t.id.clone()
+                        score: sc + 15
+                    })
+                    added_threads += 1
+                }
+            }
+        }
+    }
+
+    items.sort_by { (a: CommandItem, b: CommandItem) -> Ordering => b.score.cmp(a.score) }
+    if items.len() > 14 {
+        return items.slice(0, 14)
+    }
+    move items
+}

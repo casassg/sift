@@ -1,0 +1,169 @@
+namespace sift
+
+/// Lowercase ASCII helper for fast, allocation-light matching in Blood.
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let h = to_ascii_lower(haystack)
+    let n = to_ascii_lower(needle)
+    h.contains(n)
+}
+
+/// Detect whether an email carries an unsubscribe signal from headers or body text.
+pub fn detect_unsubscribe(explicit: bool, snippet: str, body: str, labels: [str]) -> bool {
+    if explicit { return true }
+    for lbl in labels {
+        let low = to_ascii_lower(lbl)
+        if low == "category_promotions" { return true }
+    }
+    contains_ci(snippet, "unsubscribe") || contains_ci(body, "unsubscribe") || contains_ci(body, "manage preferences")
+}
+
+/// Default preconfigured Stack Rules: same_sender, new_sender, waiting_on, unsubscribe.
+/// All 4 are fully editable, toggleable, and extensible with custom Stack Rules.
+pub fn default_stack_rules() -> Vec<StackRule> {
+    [
+        StackRule {
+            id: "rule-new-sender"
+            kind: "new_sender"
+            name: "New senders"
+            description: "Hold mail from first-time senders in a quiet stack until you allow or mute them."
+            enabled: true
+            window_days: 0
+            min_count: 1
+            builtin: true
+        },
+        StackRule {
+            id: "rule-waiting-on"
+            kind: "waiting_on"
+            name: "Waiting on"
+            description: "Surface threads awaiting a reply from someone else so nothing slips."
+            enabled: true
+            window_days: 2
+            min_count: 1
+            builtin: true
+        },
+        StackRule {
+            id: "rule-same-sender"
+            kind: "same_sender"
+            name: "Same sender"
+            description: "Group multiple threads from the same sender received within your chosen day window."
+            enabled: true
+            window_days: 3
+            min_count: 2
+            builtin: true
+        },
+        StackRule {
+            id: "rule-unsubscribe"
+            kind: "unsubscribe"
+            name: "Unsubscribe"
+            description: "Fold newsletters and broadcasts with an unsubscribe link into one calm stack."
+            enabled: true
+            window_days: 0
+            min_count: 1
+            require_unsubscribe: true
+            builtin: true
+        }
+    ]
+}
+
+/// Convert a Gmail REST API v1 thread payload into a Sift Thread with Stack signal detection.
+pub fn gmail_to_thread(raw: GmailRawThread) -> Thread {
+    let is_unread = false
+    let is_inbox = false
+    let is_starred = false
+    let is_sent = false
+    for lbl in raw.label_ids {
+        let up = to_ascii_lower(lbl)
+        if up == "unread" { is_unread = true }
+        if up == "inbox" { is_inbox = true }
+        if up == "starred" { is_starred = true }
+        if up == "sent" { is_sent = true }
+    }
+    let status = if is_inbox { "inbox" } else { "done" }
+    let display_name = if raw.from_name.is_empty() { raw.from_email.clone() } else { raw.from_name.clone() }
+    let msg_body = if raw.body.is_empty() { raw.snippet.clone() } else { raw.body.clone() }
+    let has_unsub = detect_unsubscribe(raw.has_unsubscribe, raw.snippet, msg_body, raw.label_ids.view_of())
+    let msg = Message {
+        id: "${raw.id}-m1"
+        from_name: display_name.clone()
+        from_email: raw.from_email.clone()
+        to_email: raw.to_email.clone()
+        timestamp_ms: raw.internal_date_ms
+        time_label: raw.time_label.clone()
+        body: msg_body
+        is_me: is_sent
+    }
+    Thread {
+        id: raw.id.clone()
+        subject: raw.subject.clone()
+        sender_name: display_name
+        sender_email: raw.from_email.clone()
+        snippet: raw.snippet.clone()
+        bundle: "primary"
+        status: status
+        pinned: is_starred
+        unread: is_unread
+        starred: is_starred
+        has_attachment: false
+        has_unsubscribe: has_unsub
+        waiting_on: false
+        sent_by_me: is_sent
+        snooze_until_ms: 0
+        snooze_label: ""
+        updated_ms: raw.internal_date_ms
+        time_label: raw.time_label.clone()
+        day_group: if raw.day_group.is_empty() { "Today" } else { raw.day_group.clone() }
+        read_secs: 20
+        labels: raw.label_ids.clone()
+        messages: [move msg]
+    }
+}
+
+/// Typed effect boundary for external Gmail sync so unit tests and offline mode
+/// can swap in a deterministic layer via Blood's `provide { ... }`.
+pub service MailSync {
+    fn fetch_recent() -> Vec<GmailRawThread>
+}
+
+pub layer MailSync.Demo: MailSync {
+    fn fetch_recent() -> Vec<GmailRawThread> {
+        [
+            GmailRawThread {
+                id: "gm-live-1"
+                subject: "Re: Flight UA 837 SFO -> HND seat confirmed"
+                from_name: "United Airlines"
+                from_email: "receipts@united.com"
+                to_email: "alex@sift.mail"
+                snippet: "Your boarding pass for flight UA 837 is ready. Gate G9, Seat 4A."
+                body: "Hi Alex,\n\nYour boarding pass for United flight UA 837 (SFO -> HND) is ready.\nDeparture: Tomorrow 11:15 AM, Terminal I, Gate G9, Seat 4A.\n\nSafe travels,\nUnited Airlines"
+                has_unsubscribe: false
+                internal_date_ms: 1798430400000
+                time_label: "Just now"
+                label_ids: ["INBOX", "UNREAD"]
+            }
+        ]
+    }
+}
+
+/// Pull threads from whichever `MailSync` service layer is currently provided.
+pub fn sync_from_provider() -> Vec<Thread> needs { MailSync } {
+    let raw_list = MailSync.fetch_recent()
+    let out: Vec<Thread> = []
+    for raw in raw_list {
+        out.push(gmail_to_thread(raw))
+    }
+    move out
+}

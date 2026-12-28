@@ -1,0 +1,561 @@
+namespace sift
+
+/// Build a curated, realistic demo inbox demonstrating Google Inbox concepts
+/// (Pinned, Inline Reminders, Snoozed, Done) and all 4 preconfigured Stacks:
+/// New senders, Waiting on, Same sender (within 3 days), and Unsubscribe.
+pub fn build_demo_state() -> AppState {
+    let t1 = Thread {
+        id: "t-maya-arch"
+        subject: "Q1 Blood WASM sync architecture & mobile timeline"
+        sender_name: "Maya Lin"
+        sender_email: "maya@atelier.dev"
+        snippet: "Left two comments on the offline cache — love how clean the zero-GC state reducer looks."
+        bundle: "primary"
+        status: "inbox"
+        pinned: true
+        unread: true
+        starred: true
+        has_attachment: true
+        has_unsubscribe: false
+        waiting_on: false
+        sent_by_me: false
+        updated_ms: 1798431000000
+        time_label: "10:42 AM"
+        day_group: "Today"
+        labels: ["INBOX", "UNREAD", "STARRED"]
+        messages: [
+            Message {
+                id: "m-101"
+                from_name: "Maya Lin"
+                from_email: "maya@atelier.dev"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798427400000
+                time_label: "9:42 AM"
+                body: "Hey Alex,\n\nI walked through the prototype this morning. Compiling the mailbox state machine to WebAssembly in Blood feels ridiculously snappy — zero jank even when clearing a whole stack at once.\n\nTwo quick questions before we lock the mobile milestone:\n1. Should Gmail OAuth PKCE run directly in the browser host layer so we avoid Blood's pre-alpha TLS?\n2. Are we keeping Pinned items at the top across both Today and Search?"
+                is_me: false
+            },
+            Message {
+                id: "m-102"
+                from_name: "Alex Rivera"
+                from_email: "alex@sift.mail"
+                to_email: "maya@atelier.dev"
+                timestamp_ms: 1798429200000
+                time_label: "10:12 AM"
+                body: "Yes on both!\n\nKeeping OAuth + Gmail REST transport in the browser/OS host gives us platform-audited TLS while Blood owns 100% of state, Stack Rules, search, and undo.\n\nSending over the updated Gmail shortcut map shortly."
+                is_me: true
+            },
+            Message {
+                id: "m-103"
+                from_name: "Maya Lin"
+                from_email: "maya@atelier.dev"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798431000000
+                time_label: "10:42 AM"
+                body: "Left two comments on the offline cache — love how clean the zero-GC state reducer looks.\n\nIf you can pin this until tomorrow's design crit, let's review the Stack Rules studio together at 2pm."
+                is_me: false
+            }
+        ]
+    }
+
+    let t2 = Thread {
+        id: "t-david-design"
+        subject: "Minimalist typography pass — Newsreader and cool linen"
+        sender_name: "David Okafor"
+        sender_email: "david@mono.studio"
+        snippet: "Updated the contrast tokens for both daylight and study lamp modes. Zero clutter, pure editorial calm."
+        bundle: "primary"
+        status: "inbox"
+        pinned: false
+        unread: true
+        updated_ms: 1798429800000
+        time_label: "10:18 AM"
+        day_group: "Today"
+        labels: ["INBOX", "UNREAD"]
+        messages: [
+            Message {
+                id: "m-201"
+                from_name: "David Okafor"
+                from_email: "david@mono.studio"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798429800000
+                time_label: "10:18 AM"
+                body: "Hi Alex,\n\nUpdated the contrast tokens for both daylight and study lamp modes. Zero clutter, pure editorial calm.\n\nKey tweaks:\n- Cool studio paper background with botanical pine accents\n- Newsreader optical serif for titles and reading, Plus Jakarta Sans for scanning\n- Clean Horizon progress line at the top of the desk\n\nHit 'e' to mark this done once you've checked it out!"
+                is_me: false
+            }
+        ]
+    }
+
+    let t3 = Thread {
+        id: "t-elena-coffee"
+        subject: "Dinner in the Mission this Thursday?"
+        sender_name: "Elena Rostova"
+        sender_email: "elena@rostova.me"
+        snippet: "Grabbed a 7:30pm table at Foreign Cinema if you're free after your Tokyo packing."
+        bundle: "primary"
+        status: "inbox"
+        pinned: false
+        unread: false
+        updated_ms: 1798424000000
+        time_label: "8:50 AM"
+        day_group: "Today"
+        labels: ["INBOX"]
+        messages: [
+            Message {
+                id: "m-301"
+                from_name: "Elena Rostova"
+                from_email: "elena@rostova.me"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798424000000
+                time_label: "8:50 AM"
+                body: "Hey!\n\nGrabbed a 7:30pm table at Foreign Cinema if you're free after your Tokyo packing. Sam and Priya are in too.\n\nLet me know or snooze this until tomorrow morning when you know your schedule."
+                is_me: false
+            }
+        ]
+    }
+
+    let t4 = Thread {
+        id: "t-sam-notes"
+        subject: "Notes from user interviews on calm email workflows"
+        sender_name: "Samira Patel"
+        sender_email: "samira@atelier.dev"
+        snippet: "People didn't miss rigid categories — they wanted smart Stacks that fold bursty senders and newsletters automatically."
+        bundle: "primary"
+        status: "inbox"
+        pinned: false
+        unread: false
+        has_attachment: true
+        updated_ms: 1798360000000
+        time_label: "Yesterday"
+        day_group: "Yesterday"
+        labels: ["INBOX"]
+        messages: [
+            Message {
+                id: "m-401"
+                from_name: "Samira Patel"
+                from_email: "samira@atelier.dev"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798360000000
+                time_label: "Yesterday, 4:15 PM"
+                body: "Summary from our 18 interviews:\n\n1. Grouping multiple messages from the same sender within a few days removes 60% of visual noise\n2. Folding newsletters with an Unsubscribe link keeps the inbox human-to-human\n3. Holding first-time senders in a quiet New senders stack eliminates cold-email distractions\n4. Keeping Waiting on threads visible means nothing you asked for gets forgotten."
+                is_me: false
+            }
+        ]
+    }
+
+    // Pinned flight confirmation
+    let t5 = Thread {
+        id: "t-united-flight"
+        subject: "Check-in open: Flight UA 837 SFO -> HND"
+        sender_name: "United Airlines"
+        sender_email: "receipts@united.com"
+        snippet: "Boarding pass ready, Terminal I, Gate G9, Seat 4A, departs 11:15 AM."
+        bundle: "travel"
+        status: "inbox"
+        pinned: true
+        unread: true
+        has_attachment: true
+        updated_ms: 1798428500000
+        time_label: "9:55 AM"
+        day_group: "Today"
+        labels: ["INBOX", "UNREAD"]
+        messages: [
+            Message {
+                id: "m-501"
+                from_name: "United Airlines"
+                from_email: "receipts@united.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798428500000
+                time_label: "9:55 AM"
+                body: "Your flight UA 837 from San Francisco (SFO) to Tokyo Haneda (HND) is open for check-in.\n\nConfirmation: K7R9M2\nDeparture: Dec 29, 11:15 AM, International Terminal, Gate G9\nSeat: 4A (Polaris Window)\n\nBoarding begins at 10:25 AM."
+                is_me: false
+            }
+        ]
+    }
+
+    // --- Same sender stack #1: GitHub (2 threads within 3 days) ---
+    let t6 = Thread {
+        id: "t-github-release"
+        subject: "[anomalyco/blood] Release v0.0.25: faster wasm32 builds"
+        sender_name: "GitHub"
+        sender_email: "notifications@github.com"
+        snippet: "v0.0.25 published with smaller gzipped wasm32 modules and improved std.json derives."
+        status: "inbox"
+        unread: true
+        updated_ms: 1798423000000
+        time_label: "8:35 AM"
+        day_group: "Today"
+        labels: ["INBOX", "UNREAD"]
+        messages: [
+            Message {
+                id: "m-601"
+                from_name: "GitHub"
+                from_email: "notifications@github.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798423000000
+                time_label: "8:35 AM"
+                body: "anomalyco/blood released v0.0.25.\n\nHighlights:\n- Faster incremental checks on wasm32-unknown-unknown\n- Smaller gzipped WebAssembly output\n- std.json derive improvements"
+                is_me: false
+            }
+        ]
+    }
+
+    let t7 = Thread {
+        id: "t-github-pr"
+        subject: "[sift/engine] PR #18: zero-copy slice export for Stack Rules"
+        sender_name: "GitHub"
+        sender_email: "notifications@github.com"
+        snippet: "Maya Lin approved your pull request and left 1 comment on engine.blood."
+        status: "inbox"
+        unread: true
+        updated_ms: 1798370000000
+        time_label: "Yesterday"
+        day_group: "Yesterday"
+        labels: ["INBOX", "UNREAD"]
+        messages: [
+            Message {
+                id: "m-701"
+                from_name: "GitHub"
+                from_email: "notifications@github.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798370000000
+                time_label: "Yesterday, 6:10 PM"
+                body: "Maya Lin approved PR #18 in sift/engine.\n\nComment: Clean evaluation order for Stack Rules. Ship it!"
+                is_me: false
+            }
+        ]
+    }
+
+    // --- Same sender stack #2: Stripe (2 threads within 3 days) ---
+    let t8 = Thread {
+        id: "t-stripe-payout"
+        subject: "Stripe payout of $14,820.00 is on the way"
+        sender_name: "Stripe"
+        sender_email: "notifications@stripe.com"
+        snippet: "Expected arrival in Mercury Checking ending in 4821 by Tuesday, Dec 29."
+        status: "inbox"
+        unread: true
+        updated_ms: 1798421000000
+        time_label: "8:10 AM"
+        day_group: "Today"
+        labels: ["INBOX", "UNREAD"]
+        messages: [
+            Message {
+                id: "m-801"
+                from_name: "Stripe"
+                from_email: "notifications@stripe.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798421000000
+                time_label: "8:10 AM"
+                body: "A payout of $14,820.00 USD has been initiated to Mercury Checking ending in 4821.\n\nPayout ID: po_1Q9x8K2eZvKYlo2C\nEstimated arrival: Dec 29, 2026"
+                is_me: false
+            }
+        ]
+    }
+
+    let t9 = Thread {
+        id: "t-stripe-invoice"
+        subject: "December processing fee summary is ready"
+        sender_name: "Stripe"
+        sender_email: "notifications@stripe.com"
+        snippet: "Your monthly tax invoice and fee breakdown are ready to download."
+        status: "inbox"
+        unread: false
+        has_attachment: true
+        updated_ms: 1798345000000
+        time_label: "Yesterday"
+        day_group: "Yesterday"
+        labels: ["INBOX"]
+        messages: [
+            Message {
+                id: "m-901"
+                from_name: "Stripe"
+                from_email: "notifications@stripe.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798345000000
+                time_label: "Yesterday, 11:40 AM"
+                body: "Your December 2026 processing summary and tax invoice PDF are now available in the Stripe dashboard."
+                is_me: false
+            }
+        ]
+    }
+
+    // --- New senders stack (senders NOT in known_senders) ---
+    let t10 = Thread {
+        id: "t-new-clara"
+        subject: "Short interview on building Sift in Blood?"
+        sender_name: "Clara Novak"
+        sender_email: "clara@foundry.press"
+        snippet: "Hi Alex, I write for Foundry Press — would love to feature how you built a WebAssembly email app in Blood."
+        status: "inbox"
+        unread: true
+        updated_ms: 1798426500000
+        time_label: "9:25 AM"
+        day_group: "Today"
+        labels: ["INBOX", "UNREAD"]
+        messages: [
+            Message {
+                id: "m-1001"
+                from_name: "Clara Novak"
+                from_email: "clara@foundry.press"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798426500000
+                time_label: "9:25 AM"
+                body: "Hi Alex,\n\nI write for Foundry Press and saw your early Sift build in Blood WebAssembly. Would you be up for a quick 15-minute chat next week about calm email tools and early-stage systems languages?\n\nBest,\nClara"
+                is_me: false
+            }
+        ]
+    }
+
+    let t11 = Thread {
+        id: "t-new-liam"
+        subject: "Quick question about your outbound growth workflow"
+        sender_name: "Liam Vance"
+        sender_email: "liam@outbound-scale.io"
+        snippet: "Saw you're building in San Francisco — wanted to see if we could book 10 minutes on your calendar."
+        status: "inbox"
+        unread: true
+        updated_ms: 1798412000000
+        time_label: "7:05 AM"
+        day_group: "Today"
+        labels: ["INBOX", "UNREAD"]
+        messages: [
+            Message {
+                id: "m-1101"
+                from_name: "Liam Vance"
+                from_email: "liam@outbound-scale.io"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798412000000
+                time_label: "7:05 AM"
+                body: "Hey Alex,\n\nSaw you're building in San Francisco — wanted to see if we could book 10 minutes on your calendar to walk through our automated outreach suite.\n\nBest,\nLiam"
+                is_me: false
+            }
+        ]
+    }
+
+    // --- Waiting on stack (sent last message, awaiting reply — sits in This week) ---
+    let t12 = Thread {
+        id: "t-wait-kit"
+        subject: "Intro: Kit <> Alex (Blood WASM email client)"
+        sender_name: "Kit Langton"
+        sender_email: "kit@anomaly.dev"
+        snippet: "You: Sharing our early demo of Sift — curious what you think of the wasm32 slice ABI!"
+        status: "inbox"
+        unread: false
+        waiting_on: true
+        sent_by_me: true
+        updated_ms: 1798250000000
+        time_label: "2 days ago"
+        day_group: "This week"
+        labels: ["INBOX", "SENT"]
+        messages: [
+            Message {
+                id: "m-1201"
+                from_name: "Alex Rivera"
+                from_email: "alex@sift.mail"
+                to_email: "kit@anomaly.dev"
+                timestamp_ms: 1798250000000
+                time_label: "2 days ago"
+                body: "Hey Kit,\n\nSharing our early demo of Sift — a minimalist Google Inbox revival running Blood in WebAssembly. Curious what you think of the zero-Unsafe slice export pattern!\n\nBest,\nAlex"
+                is_me: true
+            }
+        ]
+    }
+
+    let t13 = Thread {
+        id: "t-wait-cpa"
+        subject: "2026 Q4 R&D credit schedule confirmation"
+        sender_name: "Hannah Park, CPA"
+        sender_email: "hannah@northstar-cpa.com"
+        snippet: "You: Sent the signed voucher — can you confirm receipt before Jan 5?"
+        status: "inbox"
+        unread: false
+        waiting_on: true
+        sent_by_me: true
+        updated_ms: 1798230000000
+        time_label: "3 days ago"
+        day_group: "This week"
+        labels: ["INBOX", "SENT"]
+        messages: [
+            Message {
+                id: "m-1301"
+                from_name: "Alex Rivera"
+                from_email: "alex@sift.mail"
+                to_email: "hannah@northstar-cpa.com"
+                timestamp_ms: 1798230000000
+                time_label: "3 days ago"
+                body: "Hi Hannah,\n\nSent over the signed Q4 voucher and R&D credit breakdown. Could you confirm everything looks complete before Jan 5?\n\nThanks,\nAlex"
+                is_me: true
+            }
+        ]
+    }
+
+    // --- Unsubscribe stack (newsletters & broadcasts — latest Yesterday so it cohabitates in Yesterday) ---
+    let t14 = Thread {
+        id: "t-unsub-coffee"
+        subject: "Weekly roast: washed Ethiopian heirloom early access"
+        sender_name: "Sey Coffee Roasters"
+        sender_email: "hello@seyroasters.com"
+        snippet: "Bright bergamot, white peach, jasmine. Roasting Tuesday morning. Unsubscribe anytime."
+        status: "inbox"
+        unread: true
+        has_unsubscribe: true
+        updated_ms: 1798349000000
+        time_label: "Yesterday"
+        day_group: "Yesterday"
+        labels: ["INBOX", "UNREAD", "CATEGORY_PROMOTIONS"]
+        messages: [
+            Message {
+                id: "m-1401"
+                from_name: "Sey Coffee Roasters"
+                from_email: "hello@seyroasters.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798349000000
+                time_label: "Yesterday, 1:20 PM"
+                body: "This week's micro-lot from Yirgacheffe is live for early access.\n\nTasting notes: Bergamot, white peach, jasmine blossom.\n\nUnsubscribe anytime from these weekly drops."
+                is_me: false
+            }
+        ]
+    }
+
+    let t15 = Thread {
+        id: "t-unsub-fieldnotes"
+        subject: "Winter Solstice pocket notebooks are back"
+        sender_name: "Field Notes"
+        sender_email: "newsletter@fieldnotesbrand.com"
+        snippet: "Matte obsidian covers with dot-grid 60# stock. Manage preferences or unsubscribe."
+        status: "inbox"
+        unread: false
+        has_unsubscribe: true
+        updated_ms: 1798265000000
+        time_label: "2 days ago"
+        day_group: "This week"
+        labels: ["INBOX", "CATEGORY_PROMOTIONS"]
+        messages: [
+            Message {
+                id: "m-1501"
+                from_name: "Field Notes"
+                from_email: "newsletter@fieldnotesbrand.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798265000000
+                time_label: "Dec 25, 9:00 AM"
+                body: "Our quarterly Winter Solstice edition is back — matte obsidian covers, silver foil stamp, 48 dot-grid pages.\n\nManage preferences or unsubscribe at the bottom of this dispatch."
+                is_me: false
+            }
+        ]
+    }
+
+    // --- Earlier inbox thread ---
+    let t18 = Thread {
+        id: "t-earlier-kyoto"
+        subject: "2027 Kyoto studio residency dates & key handoff"
+        sender_name: "Kenji Sato"
+        sender_email: "kenji@kyoto-house.jp"
+        snippet: "The machiya studio is held for your March visit — let me know when you book flights."
+        bundle: "primary"
+        status: "inbox"
+        pinned: false
+        unread: false
+        updated_ms: 1797620000000
+        time_label: "Dec 18"
+        day_group: "Earlier"
+        labels: ["INBOX"]
+        messages: [
+            Message {
+                id: "m-1801"
+                from_name: "Kenji Sato"
+                from_email: "kenji@kyoto-house.jp"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1797620000000
+                time_label: "Dec 18"
+                body: "Hi Alex,\n\nThe machiya studio in Nakagyo is held for your March residency. Whenever you lock in your flights, send over your arrival window and we'll leave the cedar key box ready.\n\nWarmly,\nKenji"
+                is_me: false
+            }
+        ]
+    }
+
+    // --- Snoozed Thread ---
+    let t16 = Thread {
+        id: "t-snoozed-aman"
+        subject: "Reservation confirmed: Aman Tokyo (Dec 30 – Jan 4)"
+        sender_name: "Aman Tokyo"
+        sender_email: "concierge@aman.com"
+        snippet: "We look forward to welcoming you. Airport transfer from Haneda is arranged for 3:45 PM."
+        status: "snoozed"
+        snooze_until_ms: 1798800000000
+        snooze_label: "Tomorrow, 8:00 AM"
+        updated_ms: 1798352000000
+        time_label: "Yesterday"
+        day_group: "Yesterday"
+        labels: ["SNOOZED"]
+        messages: [
+            Message {
+                id: "m-1601"
+                from_name: "Aman Tokyo"
+                from_email: "concierge@aman.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798352000000
+                time_label: "Yesterday, 2:00 PM"
+                body: "Dear Alex,\n\nYour reservation at Aman Tokyo is confirmed for Dec 30 – Jan 4. Haneda Airport private transfer is confirmed for UA 837 arrival."
+                is_me: false
+            }
+        ]
+    }
+
+    // --- Done Thread ---
+    let t17 = Thread {
+        id: "t-done-domain"
+        subject: "Domain renewal confirmed: sift.mail"
+        sender_name: "Cloudflare Registrar"
+        sender_email: "noreply@cloudflare.com"
+        snippet: "sift.mail has been renewed through December 2028."
+        status: "done"
+        updated_ms: 1798200000000
+        time_label: "Dec 23"
+        day_group: "Earlier"
+        labels: []
+        messages: [
+            Message {
+                id: "m-1701"
+                from_name: "Cloudflare Registrar"
+                from_email: "noreply@cloudflare.com"
+                to_email: "alex@sift.mail"
+                timestamp_ms: 1798200000000
+                time_label: "Dec 23"
+                body: "Your domain sift.mail has been auto-renewed through Dec 2028. No action required."
+                is_me: false
+            }
+        ]
+    }
+
+    AppState {
+        account_email: "alex@sift.mail"
+        account_name: "Alex Rivera"
+        gmail_connected: false
+        next_id: 200
+        cleared_today: 0
+        known_senders: [
+            "maya@atelier.dev",
+            "david@mono.studio",
+            "elena@rostova.me",
+            "samira@atelier.dev",
+            "receipts@united.com",
+            "notifications@github.com",
+            "notifications@stripe.com",
+            "kit@anomaly.dev",
+            "hannah@northstar-cpa.com",
+            "hello@seyroasters.com",
+            "newsletter@fieldnotesbrand.com",
+            "kenji@kyoto-house.jp",
+            "concierge@aman.com",
+            "noreply@cloudflare.com"
+        ]
+        muted_senders: []
+        stack_rules: default_stack_rules()
+        threads: [
+            move t1, move t2, move t3, move t4, move t5, move t6,
+            move t7, move t8, move t9, move t10, move t11, move t12,
+            move t13, move t14, move t15, move t18, move t16, move t17
+        ]
+        undo_stack: []
+    }
+}

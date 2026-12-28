@@ -1,0 +1,8 @@
+Package {
+    name: "sift"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["sift_*"]
+    }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

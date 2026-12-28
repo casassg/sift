@@ -1,0 +1,69 @@
+name: Build Blood WASM and Deploy to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install wasm-ld (lld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld
+
+      - name: Install Blood v0.0.25 toolchain
+        run: |
+          mkdir -p /tmp/blood-toolchain
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz \
+            | tar -xz -C /tmp/blood-toolchain
+          BLOOD_BIN="$(find /tmp/blood-toolchain -maxdepth 3 -type f -name blood | head -n 1)"
+          BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+
+      - name: Verify Blood state machines, tests, check, and lint
+        working-directory: engine
+        run: |
+          blood test
+          blood check
+          blood lint
+
+      - name: Compile Blood engine to WebAssembly
+        working-directory: engine
+        run: |
+          blood build sift --release --target wasm32-unknown-unknown --emit cdylib -o ../web/sift_engine.wasm
+          ls -lh ../web/sift_engine.wasm
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload static PWA artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

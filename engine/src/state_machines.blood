@@ -1,0 +1,569 @@
+namespace sift
+
+// ============================================================================
+// Formal Algebraic State Machines for Sift:
+//   1. Email   (EmailState   / EmailEvent   / email_step)
+//   2. Thread  (ThreadState  / ThreadEvent  / thread_step)
+//   3. Stack   (StackState   / StackEvent   / stack_step)
+//   4. Section (SectionState / SectionEvent / section_step)
+//
+// Pure, zero-Unsafe, Copy/Eq/Hash/Show state machines verified exhaustively
+// via Blood's `pkg/verify` model checker (safety, liveness, conformance, and
+// mutation checks) in `state_machines_tests.blood`.
+// ============================================================================
+
+/// Chronological Inbox day bucket ordered from newest (0) to oldest (3).
+@derive(Copy, Eq, Hash, Show)
+pub enum DayBucket {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Earlier,
+}
+
+pub fn DayBucket.rank(b: DayBucket) -> u8 {
+    match b {
+        .Today => 0u8,
+        .Yesterday => 1u8,
+        .ThisWeek => 2u8,
+        .Earlier => 3u8,
+    }
+}
+
+pub fn DayBucket.newer(a: DayBucket, b: DayBucket) -> DayBucket {
+    if DayBucket.rank(a) <= DayBucket.rank(b) { a } else { b }
+}
+
+pub fn DayBucket.from_str(s: str) -> DayBucket {
+    if s == "Today" {
+        DayBucket.Today
+    } else if s == "Yesterday" {
+        DayBucket.Yesterday
+    } else if s == "This week" {
+        DayBucket.ThisWeek
+    } else {
+        DayBucket.Earlier
+    }
+}
+
+pub fn DayBucket.to_label(b: DayBucket) -> str {
+    match b {
+        .Today => "Today",
+        .Yesterday => "Yesterday",
+        .ThisWeek => "This week",
+        .Earlier => "Earlier",
+    }
+}
+
+// ============================================================================
+// 1. EMAIL STATE MACHINE (Draft -> 5s Undo-Send -> Sent | Received | Discarded)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EmailPhase {
+    Composing,
+    PendingSend,
+    Sent,
+    Received,
+    Discarded,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EmailState {
+    pub phase: EmailPhase
+    pub has_recipient: bool = false
+    pub has_subject: bool = false
+    pub has_body: bool = false
+    pub unread: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EmailEvent {
+    SetRecipient(bool),
+    SetSubject(bool),
+    SetBody(bool),
+    QueueSend,
+    CancelSend,
+    CommitSend,
+    DiscardDraft,
+    OpenReceived,
+    MarkUnread,
+}
+
+/// Pure transition relation for a single email message.
+/// Returns `Option.None` for illegal transitions.
+pub fn email_step(s: EmailState, ev: EmailEvent) -> Option<EmailState> {
+    match s.phase {
+        .Composing => match ev {
+            .SetRecipient(v) => .Some(EmailState { has_recipient: v, ..s }),
+            .SetSubject(v) => .Some(EmailState { has_subject: v, ..s }),
+            .SetBody(v) => .Some(EmailState { has_body: v, ..s }),
+            .QueueSend => {
+                if s.has_recipient && s.has_body {
+                    .Some(EmailState { phase: .PendingSend, unread: false, ..s })
+                } else {
+                    .None
+                }
+            },
+            .DiscardDraft => .Some(EmailState { phase: .Discarded, unread: false, ..s }),
+            _ => .None,
+        },
+        .PendingSend => match ev {
+            .CancelSend => .Some(EmailState { phase: .Composing, ..s }),
+            .CommitSend => .Some(EmailState { phase: .Sent, unread: false, ..s }),
+            _ => .None,
+        },
+        .Received => match ev {
+            .OpenReceived => .Some(EmailState { unread: false, ..s }),
+            .MarkUnread => .Some(EmailState { unread: true, ..s }),
+            _ => .None,
+        },
+        .Sent => .None,
+        .Discarded => .None,
+    }
+}
+
+/// Safety predicate for `EmailState`.
+pub fn email_invariants_ok(s: EmailState) -> bool {
+    match s.phase {
+        .Composing => !s.unread,
+        .PendingSend => s.has_recipient && s.has_body && !s.unread,
+        .Sent => s.has_recipient && s.has_body && !s.unread,
+        .Received => s.has_body,
+        .Discarded => !s.unread,
+    }
+}
+
+// ============================================================================
+// 2. THREAD STATE MACHINE (Inbox / Snoozed / Done + Pin + Waiting + Screener)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ThreadStatus {
+    Inbox,
+    Snoozed,
+    Done,
+}
+
+pub fn ThreadStatus.from_str(s: str) -> ThreadStatus {
+    if s == "snoozed" {
+        ThreadStatus.Snoozed
+    } else if s == "done" {
+        ThreadStatus.Done
+    } else {
+        ThreadStatus.Inbox
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ThreadState {
+    pub status: ThreadStatus = ThreadStatus.Inbox
+    pub pinned: bool = false
+    pub unread: bool = true
+    pub waiting_on: bool = false
+    /// Whether the sender has been accepted into known_senders.
+    /// Opening a thread accepts the sender; archiving unread keeps it unaccepted.
+    pub sender_accepted: bool = false
+    pub day_group: DayBucket = DayBucket.Today
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ThreadEvent {
+    /// User opens the thread: marks read AND accepts the sender.
+    Open,
+    /// Archive / mark done: preserves `unread` and `sender_accepted`.
+    Archive,
+    /// Move from Done back to Inbox: preserves `unread` and `sender_accepted`.
+    MoveToInbox,
+    /// Toggle pin: pinning moves to Inbox and clears waiting_on.
+    TogglePin,
+    /// Snooze an Inbox thread: clears pinned and waiting_on.
+    Snooze,
+    /// Wake a snoozed thread back to Inbox (Today).
+    WakeSnooze,
+    /// Toggle Waiting on: enabling moves to Inbox and clears pinned.
+    ToggleWaiting,
+    /// Mark read without opening (does NOT auto-accept a new sender).
+    MarkRead,
+    /// Mark unread.
+    MarkUnread,
+    /// Reply and archive: marks read, accepts sender, clears pin/waiting, moves to Done (Today).
+    ReplyAndDone,
+    /// Reply and wait: marks read, accepts sender, clears pin, sets waiting_on, moves to Inbox (Today).
+    ReplyAndWait,
+}
+
+/// Pure transition relation for a Sift conversation thread.
+pub fn thread_step(s: ThreadState, ev: ThreadEvent) -> Option<ThreadState> {
+    match ev {
+        .Open => .Some(ThreadState {
+            unread: false,
+            sender_accepted: true,
+            ..s
+        }),
+        .Archive => match s.status {
+            .Inbox => .Some(ThreadState {
+                status: .Done,
+                pinned: false,
+                waiting_on: false,
+                ..s
+            }),
+            _ => .None,
+        },
+        .MoveToInbox => match s.status {
+            .Done => .Some(ThreadState {
+                status: .Inbox,
+                ..s
+            }),
+            _ => .None,
+        },
+        .TogglePin => {
+            let next_pin = !s.pinned
+            if next_pin {
+                .Some(ThreadState {
+                    status: .Inbox,
+                    pinned: true,
+                    waiting_on: false,
+                    ..s
+                })
+            } else {
+                .Some(ThreadState {
+                    pinned: false,
+                    ..s
+                })
+            }
+        },
+        .Snooze => match s.status {
+            .Inbox => .Some(ThreadState {
+                status: .Snoozed,
+                pinned: false,
+                waiting_on: false,
+                ..s
+            }),
+            _ => .None,
+        },
+        .WakeSnooze => match s.status {
+            .Snoozed => .Some(ThreadState {
+                status: .Inbox,
+                day_group: .Today,
+                ..s
+            }),
+            _ => .None,
+        },
+        .ToggleWaiting => {
+            let next_wait = !s.waiting_on
+            if next_wait {
+                .Some(ThreadState {
+                    status: .Inbox,
+                    pinned: false,
+                    waiting_on: true,
+                    ..s
+                })
+            } else {
+                .Some(ThreadState {
+                    waiting_on: false,
+                    ..s
+                })
+            }
+        },
+        .MarkRead => .Some(ThreadState { unread: false, ..s }),
+        .MarkUnread => .Some(ThreadState { unread: true, ..s }),
+        .ReplyAndDone => .Some(ThreadState {
+            status: .Done,
+            pinned: false,
+            unread: false,
+            waiting_on: false,
+            sender_accepted: true,
+            day_group: .Today,
+        }),
+        .ReplyAndWait => .Some(ThreadState {
+            status: .Inbox,
+            pinned: false,
+            unread: false,
+            waiting_on: true,
+            sender_accepted: true,
+            day_group: .Today,
+        }),
+    }
+}
+
+/// Project a concrete `Thread` + `known_senders` list into its formal `ThreadState`.
+pub fn project_thread_state(t: Thread, known_senders: [str]) -> ThreadState {
+    let accepted = t.sent_by_me || list_contains_ci(known_senders, t.sender_email)
+    ThreadState {
+        status: ThreadStatus.from_str(t.status)
+        pinned: t.pinned
+        unread: t.unread
+        waiting_on: t.waiting_on
+        sender_accepted: accepted
+        day_group: DayBucket.from_str(t.day_group)
+    }
+}
+
+/// Safety invariant predicate for `ThreadState`.
+pub fn thread_invariants_ok(s: ThreadState) -> bool {
+    let pin_only_in_inbox = !s.pinned || s.status == ThreadStatus.Inbox
+    let wait_only_in_unpinned_inbox = !s.waiting_on || (s.status == ThreadStatus.Inbox && !s.pinned)
+    pin_only_in_inbox && wait_only_in_unpinned_inbox
+}
+
+// ============================================================================
+// 3. STACK STATE MACHINE (Dissolved / Collapsed / Expanded + Chronological Anchor)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StackPhase {
+    Dissolved,
+    Collapsed,
+    Expanded,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StackState {
+    pub phase: StackPhase = StackPhase.Dissolved
+    pub rule_enabled: bool = true
+    pub min_count: u8 = 2u8
+    pub thread_count: u8 = 0u8
+    pub unread_count: u8 = 0u8
+    /// Chronological anchor of the stack (= newest member thread's day bucket).
+    pub latest_bucket: DayBucket = DayBucket.Earlier
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StackEvent {
+    AddThread { bucket: DayBucket, unread: bool },
+    RemoveThread { was_unread: bool, next_latest: DayBucket },
+    ToggleExpand,
+    SwipeArchiveStack,
+    SwipeSnoozeStack,
+    ToggleRuleEnabled,
+}
+
+priv fn stack_phase_for(rule_enabled: bool, thread_count: u8, min_count: u8, keep_expanded: bool) -> StackPhase {
+    if !rule_enabled || thread_count < min_count {
+        StackPhase.Dissolved
+    } else if keep_expanded {
+        StackPhase.Expanded
+    } else {
+        StackPhase.Collapsed
+    }
+}
+
+/// Pure transition relation for a dynamic Sift Stack.
+pub fn stack_step(s: StackState, ev: StackEvent) -> Option<StackState> {
+    let max_threads = 3u8
+    match ev {
+        .AddThread { bucket, unread } => {
+            if s.thread_count >= max_threads { return .None }
+            let next_cnt = s.thread_count + 1u8
+            let next_unread = if unread { s.unread_count + 1u8 } else { s.unread_count }
+            let next_bucket = if s.thread_count == 0u8 { bucket } else { DayBucket.newer(s.latest_bucket, bucket) }
+            let next_phase = stack_phase_for(s.rule_enabled, next_cnt, s.min_count, s.phase == StackPhase.Expanded)
+            .Some(StackState {
+                phase: next_phase,
+                thread_count: next_cnt,
+                unread_count: next_unread,
+                latest_bucket: next_bucket,
+                ..s
+            })
+        },
+        .RemoveThread { was_unread, next_latest } => {
+            if s.thread_count == 0u8 { return .None }
+            if was_unread && s.unread_count == 0u8 { return .None }
+            if !was_unread && s.unread_count == s.thread_count { return .None }
+            // Remaining threads cannot be newer than the stack's previous latest_bucket.
+            if s.thread_count > 1u8 && DayBucket.rank(next_latest) < DayBucket.rank(s.latest_bucket) {
+                return .None
+            }
+            let next_cnt = s.thread_count - 1u8
+            let next_unread = if was_unread { s.unread_count - 1u8 } else { s.unread_count }
+            let next_bucket = if next_cnt == 0u8 { DayBucket.Earlier } else { next_latest }
+            let next_phase = stack_phase_for(s.rule_enabled, next_cnt, s.min_count, s.phase == StackPhase.Expanded)
+            .Some(StackState {
+                phase: next_phase,
+                thread_count: next_cnt,
+                unread_count: next_unread,
+                latest_bucket: next_bucket,
+                ..s
+            })
+        },
+        .ToggleExpand => match s.phase {
+            .Collapsed => .Some(StackState { phase: .Expanded, ..s }),
+            .Expanded => .Some(StackState { phase: .Collapsed, ..s }),
+            .Dissolved => .None,
+        },
+        .SwipeArchiveStack => match s.phase {
+            .Collapsed | .Expanded => .Some(StackState {
+                phase: .Dissolved,
+                thread_count: 0u8,
+                unread_count: 0u8,
+                latest_bucket: .Earlier,
+                ..s
+            }),
+            .Dissolved => .None,
+        },
+        .SwipeSnoozeStack => match s.phase {
+            .Collapsed | .Expanded => .Some(StackState {
+                phase: .Dissolved,
+                thread_count: 0u8,
+                unread_count: 0u8,
+                latest_bucket: .Earlier,
+                ..s
+            }),
+            .Dissolved => .None,
+        },
+        .ToggleRuleEnabled => {
+            let next_en = !s.rule_enabled
+            let next_phase = stack_phase_for(next_en, s.thread_count, s.min_count, false)
+            .Some(StackState {
+                phase: next_phase,
+                rule_enabled: next_en,
+                ..s
+            })
+        },
+    }
+}
+
+/// Safety invariant predicate for `StackState`.
+pub fn stack_invariants_ok(s: StackState) -> bool {
+    let unread_bounded = s.unread_count <= s.thread_count
+    let visible = s.phase != StackPhase.Dissolved
+    let should_be_visible = s.rule_enabled && s.thread_count >= s.min_count && s.min_count >= 1u8
+    let phase_matches = visible == should_be_visible
+    unread_bounded && phase_matches
+}
+
+// ============================================================================
+// 4. SECTION STATE MACHINE (Pinned | Today | Yesterday | This week | Earlier)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SectionKind {
+    Pinned,
+    Today,
+    Yesterday,
+    ThisWeek,
+    Earlier,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SectionPhase {
+    Hidden,
+    Visible,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SectionState {
+    pub kind: SectionKind
+    pub phase: SectionPhase = SectionPhase.Hidden
+    pub standalone_threads: u8 = 0u8
+    pub stack_count: u8 = 0u8
+    pub stacked_threads: u8 = 0u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SectionEvent {
+    AddStandaloneThread,
+    RemoveStandaloneThread,
+    AddStack { size: u8 },
+    RemoveStack { size: u8 },
+    SwipeArchiveSection,
+    SwipeSnoozeSection,
+}
+
+pub fn SectionKind.is_swipeable(k: SectionKind) -> bool {
+    k != SectionKind.Pinned
+}
+
+priv fn section_phase_for(standalone: u8, stacks: u8) -> SectionPhase {
+    if standalone > 0u8 || stacks > 0u8 {
+        SectionPhase.Visible
+    } else {
+        SectionPhase.Hidden
+    }
+}
+
+/// Pure transition relation for an Inbox Section (Pinned, Today, Yesterday, This week, Earlier).
+pub fn section_step(s: SectionState, ev: SectionEvent) -> Option<SectionState> {
+    let max_standalone = 2u8
+    let max_stacks = 2u8
+    match ev {
+        .AddStandaloneThread => {
+            if s.standalone_threads >= max_standalone { return .None }
+            let next_st = s.standalone_threads + 1u8
+            .Some(SectionState {
+                phase: section_phase_for(next_st, s.stack_count),
+                standalone_threads: next_st,
+                ..s
+            })
+        },
+        .RemoveStandaloneThread => {
+            if s.standalone_threads == 0u8 { return .None }
+            let next_st = s.standalone_threads - 1u8
+            .Some(SectionState {
+                phase: section_phase_for(next_st, s.stack_count),
+                standalone_threads: next_st,
+                ..s
+            })
+        },
+        .AddStack { size } => {
+            if s.kind == SectionKind.Pinned { return .None }
+            if size == 0u8 || s.stack_count >= max_stacks { return .None }
+            let next_sc = s.stack_count + 1u8
+            let next_sth = s.stacked_threads + size
+            .Some(SectionState {
+                phase: section_phase_for(s.standalone_threads, next_sc),
+                stack_count: next_sc,
+                stacked_threads: next_sth,
+                ..s
+            })
+        },
+        .RemoveStack { size } => {
+            if s.stack_count == 0u8 || size == 0u8 || size > s.stacked_threads { return .None }
+            let next_sc = s.stack_count - 1u8
+            let next_sth = s.stacked_threads - size
+            // Ensure remaining stacks each still own at least 1 thread.
+            if next_sth < next_sc { return .None }
+            if next_sc == 0u8 && next_sth != 0u8 { return .None }
+            .Some(SectionState {
+                phase: section_phase_for(s.standalone_threads, next_sc),
+                stack_count: next_sc,
+                stacked_threads: next_sth,
+                ..s
+            })
+        },
+        .SwipeArchiveSection => {
+            if !SectionKind.is_swipeable(s.kind) || s.phase != SectionPhase.Visible {
+                return .None
+            }
+            .Some(SectionState {
+                phase: .Hidden,
+                standalone_threads: 0u8,
+                stack_count: 0u8,
+                stacked_threads: 0u8,
+                ..s
+            })
+        },
+        .SwipeSnoozeSection => {
+            if !SectionKind.is_swipeable(s.kind) || s.phase != SectionPhase.Visible {
+                return .None
+            }
+            .Some(SectionState {
+                phase: .Hidden,
+                standalone_threads: 0u8,
+                stack_count: 0u8,
+                stacked_threads: 0u8,
+                ..s
+            })
+        },
+    }
+}
+
+/// Safety invariant predicate for `SectionState`.
+pub fn section_invariants_ok(s: SectionState) -> bool {
+    let visible_ok = (s.phase == SectionPhase.Visible) == (s.standalone_threads > 0u8 || s.stack_count > 0u8)
+    let pinned_no_stacks = s.kind != SectionKind.Pinned || (s.stack_count == 0u8 && s.stacked_threads == 0u8)
+    let stack_counts_consistent = (s.stack_count == 0u8 && s.stacked_threads == 0u8) ||
+        (s.stack_count > 0u8 && s.stacked_threads >= s.stack_count)
+    visible_ok && pinned_no_stacks && stack_counts_consistent
+}

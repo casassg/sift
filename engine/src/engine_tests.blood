@@ -1,0 +1,242 @@
+namespace sift
+
+test "all four preconfigured stacks evaluate cleanly out of the box" {
+    let state = build_demo_state()
+    let snap = build_snapshot(state, ViewQuery { section: "inbox" })
+    // Expect: New senders (2), Waiting on (2), Same sender GitHub (2), Same sender Stripe (2), Unsubscribe (2)
+    assert snap.stacks.len() == 5
+
+    let has_new = false
+    let has_wait = false
+    let has_unsub = false
+    let same_sender_stacks: u64 = 0
+    for st in snap.stacks {
+        if st.kind == "new_sender" && st.count == 2 { has_new = true }
+        if st.kind == "waiting_on" && st.count == 2 { has_wait = true }
+        if st.kind == "unsubscribe" && st.count == 2 { has_unsub = true }
+        if st.kind == "same_sender" && st.count == 2 { same_sender_stacks += 1 }
+    }
+    assert has_new
+    assert has_wait
+    assert has_unsub
+    assert same_sender_stacks == 2
+}
+
+test "same_sender window_days customization splits or merges stacks dynamically" {
+    let state = build_demo_state()
+    // Shrink same_sender window_days to 0? Note: 0 means any window. Set min_count to 3 so 2-thread groups dissolve.
+    let res = apply_action(move state, Action {
+        kind: "save_stack_rule"
+        rule: .Some(StackRule {
+            id: "rule-same-sender"
+            kind: "same_sender"
+            name: "Same sender"
+            enabled: true
+            window_days: 3
+            min_count: 3
+            builtin: true
+        })
+    })
+    let snap = build_snapshot(res.state, ViewQuery { section: "inbox" })
+    let same_cnt: u64 = 0
+    for st in snap.stacks {
+        if st.kind == "same_sender" { same_cnt += 1 }
+    }
+    assert same_cnt == 0
+}
+
+test "new sender screener allow and mute actions update stacks with undo" {
+    let state = build_demo_state()
+    let r1 = apply_action(move state, Action {
+        kind: "approve_sender"
+        sender_email: "clara@foundry.press"
+    })
+    assert r1.toast.contains("Allowed")
+    let snap1 = build_snapshot(r1.state, ViewQuery { section: "inbox" })
+    let new_cnt: u64 = 0
+    for st in snap1.stacks {
+        if st.kind == "new_sender" { new_cnt = st.count }
+    }
+    assert new_cnt == 1
+
+    let r2 = apply_action(move r1.state, Action {
+        kind: "mute_sender"
+        sender_email: "liam@outbound-scale.io"
+    })
+    assert r2.toast.contains("Muted")
+    assert r2.state.cleared_today == 1
+
+    // Undo restores muted sender thread back to New senders stack.
+    let r3 = apply_action(move r2.state, Action { kind: "undo" })
+    assert r3.state.cleared_today == 0
+}
+
+test "custom stack rules can be created, match threads, and be deleted" {
+    let state = build_demo_state()
+    let r1 = apply_action(move state, Action {
+        kind: "save_stack_rule"
+        rule: .Some(StackRule {
+            id: ""
+            kind: "custom"
+            name: "Studio Notes"
+            description: "Design and interview notes"
+            enabled: true
+            window_days: 0
+            min_count: 1
+            match_sender: "atelier.dev"
+            match_subject: ""
+            require_unsubscribe: false
+            builtin: false
+        })
+    })
+    assert r1.toast.contains("Studio Notes")
+    let snap = build_snapshot(r1.state, ViewQuery { section: "inbox" })
+    let found_custom = false
+    let custom_id = ""
+    for st in snap.stacks {
+        if st.kind == "custom" && st.title == "Studio Notes" {
+            found_custom = true
+            custom_id = st.rule_id.clone()
+        }
+    }
+    assert found_custom
+
+    let r2 = apply_action(move r1.state, Action { kind: "delete_stack_rule", rule_id: custom_id })
+    assert r2.toast.contains("Removed Studio Notes")
+}
+
+test "clear_stack and snooze_many batch-triage stacks or sections with atomic undo" {
+    let state = build_demo_state()
+    let r1 = apply_action(move state, Action {
+        kind: "clear_stack"
+        stack_label: "Unsubscribe"
+        thread_ids: ["t-unsub-coffee", "t-unsub-fieldnotes"]
+    })
+    assert r1.toast == "Cleared 2 from Unsubscribe"
+    assert r1.state.cleared_today == 2
+
+    let r2 = apply_action(move r1.state, Action { kind: "undo" })
+    assert r2.state.cleared_today == 0
+
+    let r3 = apply_action(move r2.state, Action {
+        kind: "snooze_many"
+        stack_label: "GitHub"
+        thread_ids: ["t-github-release", "t-github-pr"]
+        snooze_label: "Tomorrow, 8:00 AM"
+        snooze_until_ms: 1798500000000
+    })
+    assert r3.toast == "Snoozed 2 from GitHub until Tomorrow, 8:00 AM"
+    assert r3.state.cleared_today == 2
+    assert build_snapshot(r3.state, ViewQuery { section: "snoozed" }).flat_threads.len() == 3
+
+    let r4 = apply_action(move r3.state, Action { kind: "undo" })
+    assert r4.state.cleared_today == 0
+}
+
+test "reply_and_wait and reply_and_done update thread status cleanly" {
+    let state = build_demo_state()
+    let r1 = apply_action(move state, Action {
+        kind: "reply_and_wait"
+        thread_id: "t-elena-coffee"
+        body: "How about 8pm instead?"
+        now_ms: 1798433000000
+    })
+    assert r1.toast == "Sent and moved to Waiting on"
+
+    let r2 = apply_action(move r1.state, Action {
+        kind: "reply_and_done"
+        thread_id: "t-david-design"
+        body: "Looks great!"
+        now_ms: 1798433100000
+    })
+    assert r2.toast == "Sent and marked done"
+    assert r2.state.cleared_today == 1
+}
+
+test "MailSync effect detects unsubscribe signals on imported Gmail threads" {
+    provide { MailSync.Demo } {
+        let synced = sync_from_provider()
+        assert synced.len() == 1
+        assert !synced[0].has_unsubscribe
+    }
+}
+
+test "wasm JSON round-trip dispatches stack rules cleanly" {
+    let demo_json = encode_demo_state()
+    let demo_bytes = std.bytes.of_str(demo_json)
+    let act_json = std.json.encode(Action { kind: "toggle_stack_rule", rule_id: "rule-unsubscribe" })
+    let act_bytes = std.bytes.of_str(act_json)
+    let out_json = dispatch_json(demo_bytes.view_of(), act_bytes.view_of())
+    let decoded = std.json.decode<DispatchResult>(out_json)?
+    assert decoded.toast == "Unsubscribe stack paused"
+}
+
+test "stacks cohabitate chronologically across Today, Yesterday, This week, and Earlier" {
+    let state = build_demo_state()
+    let snap = build_snapshot(state, ViewQuery { section: "inbox" })
+
+    // Pinned: Maya Lin (10:42), United Airlines (9:55)
+    assert snap.pinned_threads.len() == 2
+    assert snap.pinned_threads[0].id == "t-maya-arch"
+
+    // Today: David Okafor (10:18) -> New senders (9:25) -> Elena (8:50) -> GitHub (8:35) -> Stripe (8:10)
+    assert snap.today_entries.len() == 5
+    assert snap.today_entries[0].kind == "thread"
+    assert snap.today_entries[1].kind == "stack"
+    assert snap.today_entries[2].kind == "thread"
+    assert snap.today_entries[3].kind == "stack"
+    assert snap.today_entries[4].kind == "stack"
+
+    // Yesterday: Samira Patel (4:15 PM) -> Unsubscribe stack (1:20 PM)
+    assert snap.yesterday_entries.len() == 2
+    assert snap.yesterday_entries[0].kind == "thread"
+    assert snap.yesterday_entries[1].kind == "stack"
+
+    // This week: Waiting on stack (2 days ago)
+    assert snap.this_week_entries.len() == 1
+    assert snap.this_week_entries[0].kind == "stack"
+
+    // Earlier: Kenji Sato (Dec 18)
+    assert snap.earlier_entries.len() == 1
+    assert snap.earlier_entries[0].kind == "thread"
+}
+
+test "opening a new sender accepts them while archiving unread keeps them unread and new" {
+    let state = build_demo_state()
+
+    // 1. Archive Liam Vance unread -> stays unread AND stays an unknown/new sender
+    let r1 = apply_action(move state, Action {
+        kind: "mark_done"
+        thread_id: "t-new-liam"
+    })
+    let liam_unread = false
+    for t in r1.state.threads {
+        if t.id == "t-new-liam" { liam_unread = t.unread }
+    }
+    assert liam_unread
+
+    // Move Liam back to Inbox -> still appears in New senders stack
+    let r2 = apply_action(move r1.state, Action {
+        kind: "mark_inbox"
+        thread_id: "t-new-liam"
+    })
+    let snap2 = build_snapshot(r2.state, ViewQuery { section: "inbox" })
+    let new_cnt: u64 = 0
+    for st in snap2.stacks {
+        if st.kind == "new_sender" { new_cnt = st.count }
+    }
+    assert new_cnt == 2
+
+    // 2. Open Clara Novak's email -> marks read AND accepts sender out of New senders
+    let r3 = apply_action(move r2.state, Action {
+        kind: "open_thread"
+        thread_id: "t-new-clara"
+    })
+    assert r3.toast == "Accepted Clara Novak"
+    let snap3 = build_snapshot(r3.state, ViewQuery { section: "inbox" })
+    let new_cnt_after: u64 = 0
+    for st in snap3.stacks {
+        if st.kind == "new_sender" { new_cnt_after = st.count }
+    }
+    assert new_cnt_after == 1
+}

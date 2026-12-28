@@ -1,0 +1,242 @@
+namespace sift
+
+/// A single message inside an email conversation thread.
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    pub id: str
+    pub from_name: str
+    pub from_email: str
+    pub to_email: str
+    pub timestamp_ms: i64
+    pub time_label: str
+    pub body: str
+    pub is_me: bool = false
+}
+
+/// An email thread with Google Inbox concepts, reading-time metadata, and Stack signals.
+@derive(std.Json, Eq, Show)
+pub struct Thread {
+    pub id: str
+    pub subject: str
+    pub sender_name: str
+    pub sender_email: str
+    pub snippet: str
+    pub bundle: str = "primary"
+    /// Lifecycle status: "inbox" | "done" | "snoozed"
+    pub status: str = "inbox"
+    pub pinned: bool = false
+    pub unread: bool = false
+    pub starred: bool = false
+    pub has_attachment: bool = false
+    pub has_unsubscribe: bool = false
+    pub waiting_on: bool = false
+    pub sent_by_me: bool = false
+    pub snooze_until_ms: i64 = 0
+    pub snooze_label: str = ""
+    pub updated_ms: i64 = 0
+    pub time_label: str = ""
+    /// Day bucket for Inbox grouping: "Today" | "Yesterday" | "This week" | "Earlier"
+    pub day_group: str = "Today"
+    /// Estimated reading time in seconds, computed in Blood.
+    pub read_secs: u64 = 20
+    pub labels: Vec<str> = []
+    pub messages: Vec<Message> = []
+}
+
+/// A user-configurable Stack Rule evaluated by Blood in real time.
+@derive(std.Json, Eq, Show)
+pub struct StackRule {
+    pub id: str
+    /// Rule kind: "same_sender" | "new_sender" | "waiting_on" | "unsubscribe" | "custom"
+    pub kind: str
+    pub name: str
+    pub description: str = ""
+    pub enabled: bool = true
+    /// Window in days for same_sender grouping or waiting_on follow-up detection.
+    pub window_days: u64 = 3
+    /// Minimum matching threads required before collapsing into a Stack.
+    pub min_count: u64 = 2
+    /// Custom rule matchers (substring match on sender email/name or subject/snippet).
+    pub match_sender: str = ""
+    pub match_subject: str = ""
+    pub require_unsubscribe: bool = false
+    pub builtin: bool = true
+}
+
+/// A single undoable state transition saved in Blood's undo stack.
+@derive(std.Json, Eq, Show)
+pub struct UndoSnapshot {
+    pub label: str
+    pub cleared_today: u64 = 0
+    pub threads: Vec<Thread>
+    pub known_senders: Vec<str> = []
+    pub muted_senders: Vec<str> = []
+}
+
+/// Complete serializable mailbox state owned by the Blood engine.
+@derive(std.Json, Eq, Show)
+pub struct AppState {
+    pub account_email: str = "alex@sift.mail"
+    pub account_name: str = "Alex Rivera"
+    pub gmail_connected: bool = false
+    pub next_id: u64 = 100
+    pub cleared_today: u64 = 0
+    pub known_senders: Vec<str> = []
+    pub muted_senders: Vec<str> = []
+    pub stack_rules: Vec<StackRule> = []
+    pub threads: Vec<Thread> = []
+    pub undo_stack: Vec<UndoSnapshot> = []
+}
+
+/// Input payload representing a Gmail REST API v1 message/thread summary for import.
+@derive(std.Json, Eq, Show)
+pub struct GmailRawThread {
+    pub id: str
+    pub subject: str = "(no subject)"
+    pub from_name: str = ""
+    pub from_email: str = ""
+    pub to_email: str = ""
+    pub snippet: str = ""
+    pub body: str = ""
+    pub has_unsubscribe: bool = false
+    pub internal_date_ms: i64 = 0
+    pub time_label: str = "Just now"
+    pub day_group: str = "Today"
+    pub label_ids: Vec<str> = []
+}
+
+/// Dispatched UI / keyboard / Gmail / Stack Rule action processed by the Blood state machine.
+@derive(std.Json, Eq, Show)
+pub struct Action {
+    /// Action kind:
+    /// "toggle_done" | "mark_done" | "mark_inbox" | "toggle_pin" | "snooze_thread" |
+    /// "unsnooze_thread" | "mark_read" | "mark_unread" | "toggle_unread" |
+    /// "toggle_waiting" | "reply_thread" | "reply_and_done" | "reply_and_wait" |
+    /// "compose_thread" | "approve_sender" | "mute_sender" | "unsubscribe_sender" |
+    /// "clear_stack" | "snooze_many" | "save_stack_rule" | "toggle_stack_rule" |
+    /// "delete_stack_rule" | "reset_stack_rules" | "undo" | "wake_snoozed" |
+    /// "import_gmail" | "reset_demo"
+    pub kind: str
+    pub thread_id: str = ""
+    pub thread_ids: Vec<str> = []
+    pub stack_label: str = ""
+    pub sender_email: str = ""
+    pub to_email: str = ""
+    pub subject: str = ""
+    pub body: str = ""
+    pub snooze_label: str = ""
+    pub snooze_until_ms: i64 = 0
+    pub now_ms: i64 = 0
+    pub account_email: str = ""
+    pub rule_id: str = ""
+    pub rule: Option<StackRule> = Option.None
+    pub gmail_threads: Vec<GmailRawThread> = []
+}
+
+/// Output of applying an Action to AppState.
+@derive(std.Json, Eq, Show)
+pub struct DispatchResult {
+    pub state: AppState
+    pub toast: str = ""
+    pub can_undo: bool = false
+    pub focus_thread_id: str = ""
+}
+
+/// Query parameters for building the current UI view snapshot.
+@derive(std.Json, Eq, Show)
+pub struct ViewQuery {
+    /// "inbox" | "pinned" | "snoozed" | "done" | "sent"
+    pub section: str = "inbox"
+    pub search: str = ""
+    pub pinned_only: bool = false
+    pub expanded_stacks: Vec<str> = []
+    pub now_ms: i64 = 0
+}
+
+/// A dynamically computed Stack in the Inbox stream produced by Stack Rules.
+@derive(std.Json, Eq, Show)
+pub struct StackGroup {
+    pub id: str
+    pub rule_id: str
+    /// "same_sender" | "new_sender" | "waiting_on" | "unsubscribe" | "custom"
+    pub kind: str
+    pub title: str
+    pub subtitle: str
+    pub count: u64
+    pub unread_count: u64
+    pub expanded: bool
+    pub latest_time: str
+    pub latest_ms: i64 = 0
+    pub day_group: str = "Today"
+    pub threads: Vec<Thread>
+}
+
+/// A unified chronological item in an Inbox section: either a single Thread or a StackGroup.
+@derive(std.Json, Eq, Show)
+pub struct StreamEntry {
+    /// "thread" | "stack"
+    pub kind: str
+    pub sort_ms: i64
+    pub day_group: str
+    pub thread: Option<Thread> = Option.None
+    pub stack: Option<StackGroup> = Option.None
+}
+
+/// Sidebar badge counts computed in one pass by Blood.
+@derive(Copy, std.Json, Eq, Show)
+pub struct SectionCounts {
+    pub inbox: u64 = 0
+    pub unread: u64 = 0
+    pub pinned: u64 = 0
+    pub snoozed: u64 = 0
+    pub done: u64 = 0
+    pub sent: u64 = 0
+    pub active_rules: u64 = 0
+}
+
+/// Derived view model rendered by the minimalist PWA shell.
+@derive(std.Json, Eq, Show)
+pub struct ViewSnapshot {
+    pub section: str
+    pub search: str
+    pub pinned_only: bool
+    pub counts: SectionCounts
+    pub cleared_today: u64 = 0
+    pub total_inbox_read_secs: u64 = 0
+    pub pinned_threads: Vec<Thread>
+    pub stacks: Vec<StackGroup>
+    pub today_threads: Vec<Thread>
+    pub yesterday_threads: Vec<Thread>
+    pub this_week_threads: Vec<Thread>
+    pub earlier_threads: Vec<Thread>
+    pub today_entries: Vec<StreamEntry>
+    pub yesterday_entries: Vec<StreamEntry>
+    pub this_week_entries: Vec<StreamEntry>
+    pub earlier_entries: Vec<StreamEntry>
+    pub flat_threads: Vec<Thread>
+    pub stack_rules: Vec<StackRule>
+    pub is_inbox_zero: bool
+    pub undo_label: str
+    pub can_undo: bool
+}
+
+/// Request payload for Cmd+K command palette search.
+@derive(std.Json, Eq, Show)
+pub struct CommandQuery {
+    pub query: str = ""
+    pub selected_thread_id: str = ""
+    pub active_section: str = "inbox"
+}
+
+/// Ranked Cmd+K command palette entry returned by Blood.
+@derive(std.Json, Eq, Show)
+pub struct CommandItem {
+    pub id: str
+    pub title: str
+    pub subtitle: str
+    pub shortcut: str
+    pub category: str
+    pub action_kind: str
+    pub target_id: str = ""
+    pub score: u64 = 0
+}
