@@ -39,6 +39,7 @@ jobs:
       - name: Verify Blood state machines, tests, check, and lint
         working-directory: engine
         run: |
+          blood pkg fetch
           blood test
           blood check
           blood lint
