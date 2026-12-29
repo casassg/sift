@@ -21,7 +21,7 @@ import {
   modifyGmailThreadLabels,
   sendGmailRawMessage,
   trySilentRenewGmailToken,
-} from './gmail-adapter.js?v=18';
+} from './gmail-adapter.js?v=19';
 
 const DEFAULT_API = {
   getSavedClientId,

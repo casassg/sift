@@ -14,14 +14,14 @@
  * - `modal`: `<dialog>.showModal()` + top-layer exit animation fallback
  */
 
-import { GmailReconciler } from './gmail-reconciler.js?v=18';
+import { GmailReconciler } from './gmail-reconciler.js?v=19';
 import {
   authorizeGmail,
   fetchArchivedGmailThreads,
   getSavedClientId,
   getSavedSession,
   hasLiveGmailSession,
-} from './gmail-adapter.js?v=18';
+} from './gmail-adapter.js?v=19';
 
 const LEGACY_STATE_KEY = 'sift_blood_state_v5';
 const LEGACY_SYNC_KEY = 'sift_gmail_sync_state_v1';
@@ -592,7 +592,7 @@ window.__bw_hooks = {
   'sift-host': {
     mounted(_el, ctx) {
       hostCtx = ctx;
-      worker = new Worker('./mailbox-worker.js?v=18');
+      worker = new Worker('./mailbox-worker.js?v=19');
       worker.addEventListener('message', (event) => {
         const { id, ok, result, error } = event.data || {};
         const p = workerPending.get(id);
@@ -914,7 +914,7 @@ window.__bw_hooks = {
 
 // Load blood-dom microkernel only after hooks are registered synchronously.
 try {
-  await import('./vendor/blood-dom.min.js?v=18');
+  await import('./vendor/blood-dom.min.js?v=19');
 } catch (err) {
   console.error('Failed to load blood-dom microkernel:', err);
   window.__siftShowBootError?.(err);

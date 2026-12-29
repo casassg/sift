@@ -59,7 +59,7 @@ async function writeIdbBytes(bytes) {
   });
 }
 
-async function loadWasm(url = './sift_worker.wasm?v=18') {
+async function loadWasm(url = './sift_worker.wasm?v=19') {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
   let loaded;
@@ -152,7 +152,7 @@ async function handleMethod(method, params = {}) {
   switch (method) {
     case 'init': {
       const [, savedDb] = await Promise.all([
-        loadWasm('./sift_worker.wasm?v=18'),
+        loadWasm('./sift_worker.wasm?v=19'),
         readIdbBytes().catch(() => new Uint8Array(0)),
       ]);
       const initPayload = JSON.stringify({

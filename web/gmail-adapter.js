@@ -8,7 +8,7 @@
  * runs Smart Bundle classification, state updates, and indexing.
  */
 
-import { SIFT_CONFIG } from './config.js?v=18';
+import { SIFT_CONFIG } from './config.js?v=19';
 
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const GMAIL_SCOPES = 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send';
@@ -214,6 +214,48 @@ function loadGisScript() {
   });
 }
 
+const FORCE_CONSENT_KEY = 'sift_gmail_force_consent';
+
+function shouldForceConsent() {
+  try {
+    return sessionStorage.getItem(FORCE_CONSENT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setForceConsent(flag) {
+  try {
+    if (flag) sessionStorage.setItem(FORCE_CONSENT_KEY, '1');
+    else sessionStorage.removeItem(FORCE_CONSENT_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+async function fetchProfileEmail(accessToken) {
+  const profileRes = await fetch(`${GMAIL_API_BASE}/profile`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!profileRes.ok) {
+    let detail = '';
+    let reason = '';
+    try {
+      const errBody = await profileRes.json();
+      detail = errBody?.error?.message || '';
+      reason = errBody?.error?.errors?.[0]?.reason || errBody?.error?.status || '';
+    } catch {
+      // Ignore non-JSON error body
+    }
+    const suffix = detail ? ` ${detail}` : '';
+    const err = makeHttpError(`Gmail profile fetch failed (${profileRes.status}).${suffix}`, profileRes.status);
+    err.reason = reason;
+    throw err;
+  }
+  const profile = await profileRes.json();
+  return profile.emailAddress || '';
+}
+
 /**
  * Request an OAuth 2.0 access token via Google Identity Services (popup flow)
  * using the user's own Google Cloud Web OAuth Client ID.
@@ -224,6 +266,8 @@ export async function authorizeGmail(clientId, { loginHint = '', prompt = 'conse
   }
   saveClientId(clientId);
   await loadGisScript();
+
+  const effectivePrompt = prompt === '' && shouldForceConsent() ? 'consent' : prompt;
 
   const requestToken = (promptMode) =>
     new Promise((resolve, reject) => {
@@ -240,6 +284,7 @@ export async function authorizeGmail(clientId, { loginHint = '', prompt = 'conse
       const cfg = {
         client_id: clientId.trim(),
         scope: GMAIL_SCOPES,
+        include_granted_scopes: true,
         callback: (resp) => {
           if (resp.error) {
             const err = new Error(resp.error_description || resp.error);
@@ -247,43 +292,80 @@ export async function authorizeGmail(clientId, { loginHint = '', prompt = 'conse
             finish(reject, err);
             return;
           }
-          if (resp.scope && !String(resp.scope).includes('gmail.modify')) {
-            finish(reject, new Error('Gmail modify permission is required to archive emails. Please allow Gmail access and try again.'));
+          const hasModify = typeof window.google?.accounts?.oauth2?.hasGrantedAllScopes === 'function'
+            ? window.google.accounts.oauth2.hasGrantedAllScopes(resp, 'https://www.googleapis.com/auth/gmail.modify')
+            : String(resp.scope || '').includes('gmail.modify');
+          if (!hasModify) {
+            if (promptMode === '') {
+              const err = new Error('Gmail permission confirmation required.');
+              err.code = 'consent_required';
+              finish(reject, err);
+              return;
+            }
+            finish(reject, new Error('Gmail modify permission is required. Please check the Gmail access box on the Google consent screen and try again.'));
             return;
           }
           const expiresInSec = Number(resp.expires_in || 3600);
           const expiresAt = Date.now() + Math.max(60, expiresInSec - 60) * 1000;
           finish(resolve, { accessToken: resp.access_token, expiresAt });
         },
-        error_callback: (err) => finish(reject, new Error(err?.message || 'OAuth popup closed or blocked.')),
+        error_callback: (err) => {
+          const e = new Error(err?.message || 'OAuth popup closed or blocked.');
+          e.code = err?.type || 'popup_error';
+          finish(reject, e);
+        },
       };
       if (loginHint) cfg.hint = loginHint;
       const client = window.google.accounts.oauth2.initTokenClient(cfg);
       client.requestAccessToken({ prompt: promptMode });
     });
 
+  let usedPrompt = effectivePrompt;
   let tokenResp;
   try {
-    tokenResp = await requestToken(prompt);
+    tokenResp = await requestToken(usedPrompt);
   } catch (err) {
     if (
-      prompt === '' &&
+      usedPrompt === '' &&
       (err?.code === 'consent_required' || err?.code === 'interaction_required' || err?.code === 'login_required')
     ) {
-      tokenResp = await requestToken('consent');
+      setForceConsent(true);
+      usedPrompt = 'consent';
+      try {
+        tokenResp = await requestToken('consent');
+      } catch (retryErr) {
+        if (retryErr?.code === 'popup_failed_to_open' || retryErr?.code === 'popup_closed') {
+          throw new Error('Google needs permission confirmation — tap Reconnect Gmail once more.');
+        }
+        throw retryErr;
+      }
     } else {
       throw err;
     }
   }
 
-  const profileRes = await fetch(`${GMAIL_API_BASE}/profile`, {
-    headers: { Authorization: `Bearer ${tokenResp.accessToken}` },
-  });
-  if (!profileRes.ok) {
-    throw new Error(`Gmail profile fetch failed (${profileRes.status}).`);
+  let email = '';
+  try {
+    email = await fetchProfileEmail(tokenResp.accessToken);
+  } catch (err) {
+    if ((err?.status === 403 || err?.status === 401) && usedPrompt === '') {
+      clearAccessToken();
+      setForceConsent(true);
+      try {
+        tokenResp = await requestToken('consent');
+        email = await fetchProfileEmail(tokenResp.accessToken);
+      } catch (retryErr) {
+        if (retryErr?.code === 'popup_failed_to_open' || retryErr?.code === 'popup_closed') {
+          throw new Error('Google needs permission confirmation — tap Reconnect Gmail once more.');
+        }
+        throw retryErr;
+      }
+    } else {
+      throw err;
+    }
   }
-  const profile = await profileRes.json();
-  const email = profile.emailAddress || '';
+
+  setForceConsent(false);
   saveSessionValues({
     accessToken: tokenResp.accessToken,
     email,
