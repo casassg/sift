@@ -1,16 +1,16 @@
-const CACHE_NAME = 'sift-pwa-v17';
+const CACHE_NAME = 'sift-pwa-v18';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css',
-  './config.js',
-  './sift-hooks.js',
-  './gmail-adapter.js',
-  './gmail-reconciler.js',
-  './mailbox-worker.js',
-  './sift_ui.wasm',
-  './sift_worker.wasm',
-  './vendor/blood-dom.min.js',
+  './styles.css?v=18',
+  './config.js?v=18',
+  './sift-hooks.js?v=18',
+  './gmail-adapter.js?v=18',
+  './gmail-reconciler.js?v=18',
+  './mailbox-worker.js?v=18',
+  './sift_ui.wasm?v=18',
+  './sift_worker.wasm?v=18',
+  './vendor/blood-dom.min.js?v=18',
   './vendor/purify.es.mjs',
   './manifest.webmanifest',
   './icon.svg',
@@ -41,7 +41,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(
-    fetch(req)
+    fetch(req, { cache: 'no-cache' })
       .then((res) => {
         if (res.ok) {
           const copy = res.clone();

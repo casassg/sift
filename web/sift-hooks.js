@@ -14,14 +14,14 @@
  * - `modal`: `<dialog>.showModal()` + top-layer exit animation fallback
  */
 
-import { GmailReconciler } from './gmail-reconciler.js';
+import { GmailReconciler } from './gmail-reconciler.js?v=18';
 import {
   authorizeGmail,
   fetchArchivedGmailThreads,
   getSavedClientId,
   getSavedSession,
   hasLiveGmailSession,
-} from './gmail-adapter.js';
+} from './gmail-adapter.js?v=18';
 
 const LEGACY_STATE_KEY = 'sift_blood_state_v5';
 const LEGACY_SYNC_KEY = 'sift_gmail_sync_state_v1';
@@ -47,6 +47,7 @@ let currentMeta = { gmail_connected: false, account_email: '' };
 let archivedNextPageToken = '';
 let archivedLoading = false;
 let pendingSwipeSnooze = null;
+let authInFlight = false;
 
 function cacheOpenThreadBodies(snapshot) {
   const th = snapshot?.open_thread;
@@ -144,6 +145,8 @@ function toggleTheme() {
 }
 
 async function handleGmailAuthorize(clientId, source) {
+  if (authInFlight) return;
+  authInFlight = true;
   const cid = (clientId || '').trim() || getSavedClientId();
   const sess = getSavedSession();
   try {
@@ -177,10 +180,14 @@ async function handleGmailAuthorize(clientId, source) {
     }
   } catch (err) {
     pushToBlood('gmail_result', { ok: false, source, email: '', error_msg: err?.message || 'Unable to authorize Gmail.' });
+  } finally {
+    authInFlight = false;
   }
 }
 
 async function handleSyncPillClick() {
+  if (authInFlight) return;
+  authInFlight = true;
   try {
     const sess = getSavedSession();
     if (hasLiveGmailSession() && sess.email) {
@@ -205,6 +212,8 @@ async function handleSyncPillClick() {
   } catch (err) {
     pushToBlood('gmail_result', { ok: false, source: 'pill', email: '', error_msg: '' });
     pushToBlood('toast', err?.message || 'Unable to sync with Gmail');
+  } finally {
+    authInFlight = false;
   }
 }
 
@@ -583,7 +592,7 @@ window.__bw_hooks = {
   'sift-host': {
     mounted(_el, ctx) {
       hostCtx = ctx;
-      worker = new Worker('./mailbox-worker.js');
+      worker = new Worker('./mailbox-worker.js?v=18');
       worker.addEventListener('message', (event) => {
         const { id, ok, result, error } = event.data || {};
         const p = workerPending.get(id);
@@ -671,7 +680,7 @@ window.__bw_hooks = {
           onboarded,
         });
 
-        if (currentMeta.gmail_connected) {
+        if (currentMeta.gmail_connected && hasLiveGmailSession()) {
           reconciler.reconcileNow({ pull: true, silent: true }).catch(() => {});
         }
       })();
@@ -904,7 +913,12 @@ window.__bw_hooks = {
 };
 
 // Load blood-dom microkernel only after hooks are registered synchronously.
-await import('./vendor/blood-dom.min.js');
+try {
+  await import('./vendor/blood-dom.min.js?v=18');
+} catch (err) {
+  console.error('Failed to load blood-dom microkernel:', err);
+  window.__siftShowBootError?.(err);
+}
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});

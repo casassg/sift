@@ -8,7 +8,7 @@
  * runs Smart Bundle classification, state updates, and indexing.
  */
 
-import { SIFT_CONFIG } from './config.js';
+import { SIFT_CONFIG } from './config.js?v=18';
 
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const GMAIL_SCOPES = 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send';
@@ -227,6 +227,16 @@ export async function authorizeGmail(clientId, { loginHint = '', prompt = 'conse
 
   const requestToken = (promptMode) =>
     new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(val);
+      };
+      const timer = setTimeout(() => {
+        finish(reject, new Error('Sign-in timed out. Tap Reconnect Gmail to try again.'));
+      }, 90000);
       const cfg = {
         client_id: clientId.trim(),
         scope: GMAIL_SCOPES,
@@ -234,18 +244,18 @@ export async function authorizeGmail(clientId, { loginHint = '', prompt = 'conse
           if (resp.error) {
             const err = new Error(resp.error_description || resp.error);
             err.code = resp.error;
-            reject(err);
+            finish(reject, err);
             return;
           }
           if (resp.scope && !String(resp.scope).includes('gmail.modify')) {
-            reject(new Error('Gmail modify permission is required to archive emails. Please allow Gmail access and try again.'));
+            finish(reject, new Error('Gmail modify permission is required to archive emails. Please allow Gmail access and try again.'));
             return;
           }
           const expiresInSec = Number(resp.expires_in || 3600);
           const expiresAt = Date.now() + Math.max(60, expiresInSec - 60) * 1000;
-          resolve({ accessToken: resp.access_token, expiresAt });
+          finish(resolve, { accessToken: resp.access_token, expiresAt });
         },
-        error_callback: (err) => reject(new Error(err?.message || 'OAuth popup closed or blocked.')),
+        error_callback: (err) => finish(reject, new Error(err?.message || 'OAuth popup closed or blocked.')),
       };
       if (loginHint) cfg.hint = loginHint;
       const client = window.google.accounts.oauth2.initTokenClient(cfg);
@@ -256,7 +266,10 @@ export async function authorizeGmail(clientId, { loginHint = '', prompt = 'conse
   try {
     tokenResp = await requestToken(prompt);
   } catch (err) {
-    if (prompt === '' && (err?.code === 'consent_required' || err?.code === 'interaction_required')) {
+    if (
+      prompt === '' &&
+      (err?.code === 'consent_required' || err?.code === 'interaction_required' || err?.code === 'login_required')
+    ) {
       tokenResp = await requestToken('consent');
     } else {
       throw err;

@@ -21,7 +21,7 @@ import {
   modifyGmailThreadLabels,
   sendGmailRawMessage,
   trySilentRenewGmailToken,
-} from './gmail-adapter.js';
+} from './gmail-adapter.js?v=18';
 
 const DEFAULT_API = {
   getSavedClientId,
@@ -63,6 +63,7 @@ export class GmailReconciler {
     pokeDebounceMs = 250,
     renewCooldownMs = 5 * 60 * 1000,
     proactiveRenewBufferMs = 180000,
+    autoSilentRenew = false,
   }) {
     this.store = store;
     this.getMeta = getMeta;
@@ -73,6 +74,7 @@ export class GmailReconciler {
     this.pokeDebounceMs = pokeDebounceMs;
     this.renewCooldownMs = renewCooldownMs;
     this.proactiveRenewBufferMs = proactiveRenewBufferMs;
+    this.autoSilentRenew = Boolean(autoSilentRenew);
 
     this._timer = null;
     this._pokeTimer = null;
@@ -122,12 +124,18 @@ export class GmailReconciler {
     if (!this._started || !this.getMeta()?.gmail_connected) return;
     const sess = this.api.getSavedSession();
     if (!sess?.accessToken || sess.isExpired || !sess.expiresAt) return;
-    const delay = sess.expiresAt - this.proactiveRenewBufferMs - Date.now();
-    if (delay <= 0) return;
+    const delay = this.autoSilentRenew
+      ? sess.expiresAt - this.proactiveRenewBufferMs - Date.now()
+      : Math.max(0, sess.expiresAt - Date.now());
+    if (this.autoSilentRenew && delay <= 0) return;
     // Cap timer delay to avoid 32-bit overflow.
     const clamped = Math.min(delay, 2147483640);
     this._renewTimer = setTimeout(() => {
       this._renewTimer = null;
+      if (!this.autoSilentRenew) {
+        this._emit('needs_auth', this._lastPendingCount);
+        return;
+      }
       this._ensureLiveToken({ allowSilentRenew: true }).then((live) => {
         if (live) this._scheduleRenewTimer();
         else this._emit('needs_auth', this._lastPendingCount);
@@ -160,18 +168,24 @@ export class GmailReconciler {
   }
 
   _canAttemptSilentRenew() {
+    if (!this.autoSilentRenew) return false;
     if (this._lastSilentRenewFailedAt === 0) return true;
     return Date.now() - this._lastSilentRenewFailedAt >= this.renewCooldownMs;
   }
 
-  async _ensureLiveToken({ allowSilentRenew = true, forceEmail = '' } = {}) {
+  async _ensureLiveToken({ allowSilentRenew = this.autoSilentRenew, forceEmail = '' } = {}) {
     const sess = this.api.getSavedSession();
+    if (!this.autoSilentRenew || !allowSilentRenew) {
+      if (sess?.accessToken && !sess.isExpired) return sess;
+      return null;
+    }
+
     const expiringSoon = this.api.isTokenExpiringSoon(this.proactiveRenewBufferMs);
     if (sess?.accessToken && !sess.isExpired && !expiringSoon) {
       return sess;
     }
 
-    if (allowSilentRenew && this._canAttemptSilentRenew()) {
+    if (this._canAttemptSilentRenew()) {
       const clientId = this.api.getSavedClientId();
       if (clientId) {
         const email = forceEmail || this.getMeta()?.account_email || sess?.email || '';
@@ -200,6 +214,10 @@ export class GmailReconciler {
 
   _triggerBackgroundPull() {
     if (!this.getMeta()?.gmail_connected) return;
+    if (!this.autoSilentRenew && !this.api.hasLiveGmailSession()) {
+      this._emit('needs_auth', this._lastPendingCount);
+      return;
+    }
     this.reconcileNow({ pull: true, silent: true }).catch(() => {});
   }
 
@@ -256,7 +274,7 @@ export class GmailReconciler {
 
   poke() {
     if (!this.getMeta()?.gmail_connected) return;
-    if (!this.api.hasLiveGmailSession() && !this._canAttemptSilentRenew()) {
+    if (!this.api.hasLiveGmailSession() && (!this.autoSilentRenew || !this._canAttemptSilentRenew())) {
       this._emit('needs_auth', this._lastPendingCount);
       return;
     }
@@ -330,7 +348,7 @@ export class GmailReconciler {
     try {
       return await this._runCycle(opts);
     } catch (err) {
-      if (err?.status === 401 && !didRetryAuth) {
+      if (err?.status === 401 && this.autoSilentRenew && !didRetryAuth) {
         this.api.clearAccessToken();
         const renewed = await this._ensureLiveToken({
           allowSilentRenew: true,
@@ -353,7 +371,7 @@ export class GmailReconciler {
     }
 
     const sess = await this._ensureLiveToken({
-      allowSilentRenew: true,
+      allowSilentRenew: this.autoSilentRenew,
       forceEmail: forceAccountEmail,
     });
     if (!sess?.accessToken) {
