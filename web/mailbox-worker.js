@@ -1,10 +1,10 @@
 /**
- * Minimal classic Web Worker hosting Sift's pure-Blood SQLite 3 (`bsqlite`)
- * and bidirectional reconciler engine (`sift_worker.wasm`).
+ * Minimal Web Worker hosting Sift's pure-Blood SQLite 3 (`bsqlite`), Gmail REST
+ * codec, and bidirectional reconciler state machine (`sift_worker.wasm`).
  *
- * ZERO SQL strings, ZERO business logic, and ZERO sql.js in JavaScript.
- * JS only persists the exported raw SQLite 3 binary blob to IndexedDB (150ms debounce)
- * and shuttles UTF-8 JSON payloads between `postMessage` and Blood WASM.
+ * ZERO SQL strings, ZERO Gmail URLs, ZERO MIME parsing, and ZERO reconciler
+ * logic in JavaScript. JS only persists the raw SQLite blob to IndexedDB and
+ * executes Blood's `http_fetch`, `set_timer`, and `emit_*` effects.
  */
 
 const IDB_NAME = 'sift_sqlite_store_v1';
@@ -21,6 +21,12 @@ let persistTimer = null;
 let persistDirty = false;
 let persistChain = Promise.resolve();
 
+const activeTimers = new Map();
+const pendingSyncs = new Map();
+const pendingProfiles = new Map();
+let nextSyncId = 1;
+let nextProfileReqId = 900000;
+
 function openIdb() {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
@@ -29,9 +35,8 @@ function openIdb() {
     }
     const req = indexedDB.open(IDB_NAME, 1);
     req.onupgradeneeded = () => {
-      const idb = req.result;
-      if (!idb.objectStoreNames.contains(IDB_STORE)) {
-        idb.createObjectStore(IDB_STORE);
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+        req.result.createObjectStore(IDB_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -42,8 +47,7 @@ function openIdb() {
 async function readIdbBytes() {
   const idb = await openIdb();
   return new Promise((resolve, reject) => {
-    const tx = idb.transaction(IDB_STORE, 'readonly');
-    const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+    const req = idb.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).get(IDB_KEY);
     req.onsuccess = () => resolve(req.result ? new Uint8Array(req.result) : new Uint8Array(0));
     req.onerror = () => reject(req.error || new Error('Failed reading SQLite blob'));
   });
@@ -59,19 +63,14 @@ async function writeIdbBytes(bytes) {
   });
 }
 
-async function loadWasm(url = './sift_worker.wasm?v=19') {
+async function loadWasm(url = './sift_worker.wasm?v=20') {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
-  let loaded;
-  if (WebAssembly.instantiateStreaming && res.headers.get('content-type')?.includes('application/wasm')) {
-    loaded = await WebAssembly.instantiateStreaming(res, {});
-  } else {
-    loaded = await WebAssembly.instantiate(await res.arrayBuffer(), {});
-  }
+  const loaded = WebAssembly.instantiateStreaming && res.headers.get('content-type')?.includes('application/wasm')
+    ? await WebAssembly.instantiateStreaming(res, {})
+    : await WebAssembly.instantiate(await res.arrayBuffer(), {});
   wasmExports = loaded.instance.exports;
-  if (typeof wasmExports.__wasm_call_ctors === 'function') {
-    wasmExports.__wasm_call_ctors();
-  }
+  if (typeof wasmExports.__wasm_call_ctors === 'function') wasmExports.__wasm_call_ctors();
 }
 
 function writeBytes(rawBytes) {
@@ -82,15 +81,8 @@ function writeBytes(rawBytes) {
   return { ptr, len: rawBytes.byteLength };
 }
 
-function writeStr(str) {
-  return writeBytes(encoder.encode(str));
-}
-
-function freeBuf(buf) {
-  if (buf && buf.ptr !== 0 && buf.len > 0) {
-    wasmExports.blood_free(buf.ptr, buf.len);
-  }
-}
+function writeStr(str) { return writeBytes(encoder.encode(str)); }
+function freeBuf(buf) { if (buf && buf.ptr !== 0 && buf.len > 0) wasmExports.blood_free(buf.ptr, buf.len); }
 
 function callOutBytes(invoke, initialCap = 65536) {
   let cap = initialCap;
@@ -100,9 +92,7 @@ function callOutBytes(invoke, initialCap = 65536) {
     if (outPtr === 0) throw new Error('Blood WASM output allocation failed');
     try {
       const needed = invoke(outPtr, allocCap) >>> 0;
-      if (needed <= allocCap) {
-        return new Uint8Array(wasmExports.memory.buffer.slice(outPtr, outPtr + needed));
-      }
+      if (needed <= allocCap) return new Uint8Array(wasmExports.memory.buffer.slice(outPtr, outPtr + needed));
       cap = needed + 128;
     } finally {
       wasmExports.blood_free(outPtr, allocCap);
@@ -111,25 +101,15 @@ function callOutBytes(invoke, initialCap = 65536) {
   throw new Error('Blood WASM output exceeded retry buffer');
 }
 
-function callOutJson(invoke, initialCap = 65536) {
-  const bytes = callOutBytes(invoke, initialCap);
-  return JSON.parse(decoder.decode(bytes));
-}
-
-function callOutStr(invoke, initialCap = 65536) {
-  return decoder.decode(callOutBytes(invoke, initialCap));
-}
+function callOutStr(invoke, cap = 65536) { return decoder.decode(callOutBytes(invoke, cap)); }
+function callOutJson(invoke, cap = 65536) { return JSON.parse(callOutStr(invoke, cap)); }
 
 async function flushPersistNow() {
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
   if (!wasmExports || workerHandle === 0n || !persistDirty) return false;
   persistDirty = false;
-  const nowBig = BigInt(Date.now());
   const dbBytes = callOutBytes(
-    (outPtr, cap) => wasmExports.sift_worker_export_db(workerHandle, nowBig, outPtr, cap),
+    (outPtr, cap) => wasmExports.sift_worker_export_db(workerHandle, BigInt(Date.now()), outPtr, cap),
     262144,
   );
   if (dbBytes.byteLength > 0) {
@@ -142,17 +122,147 @@ async function flushPersistNow() {
 function schedulePersist() {
   persistDirty = true;
   if (persistTimer) clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    flushPersistNow().catch(() => {});
-  }, PERSIST_DEBOUNCE_MS);
+  persistTimer = setTimeout(() => { persistTimer = null; flushPersistNow().catch(() => {}); }, PERSIST_DEBOUNCE_MS);
+}
+
+function sendBloodSyncEvent(ev) {
+  if (!wasmExports || workerHandle === 0n) return;
+  const payload = {
+    now_ms: Date.now(),
+    tz_offset_mins: new Date().getTimezoneOffset(),
+    ...ev,
+  };
+  const buf = writeStr(JSON.stringify(payload));
+  let effects;
+  try {
+    effects = callOutJson(
+      (outPtr, cap) => wasmExports.sift_worker_sync_event(workerHandle, buf.ptr, buf.len, outPtr, cap),
+      65536,
+    );
+  } finally {
+    freeBuf(buf);
+  }
+  if (Array.isArray(effects)) {
+    for (const fx of effects) runSyncEffect(fx);
+  }
+}
+
+function runSyncEffect(fx) {
+  switch (fx.kind) {
+    case 'http_fetch': {
+      const headers = {};
+      if (fx.auth_token) headers.Authorization = `Bearer ${fx.auth_token}`;
+      if (fx.body) headers['Content-Type'] = 'application/json';
+      const opts = { method: fx.method || 'GET', headers };
+      if (fx.body && opts.method !== 'GET' && opts.method !== 'HEAD') opts.body = fx.body;
+      fetch(fx.url, opts)
+        .then(async (res) => {
+          const text = await res.text().catch(() => '');
+          sendBloodSyncEvent({ kind: 'http_res', req_id: fx.req_id, status: res.status, body: text });
+        })
+        .catch(() => {
+          sendBloodSyncEvent({ kind: 'http_res', req_id: fx.req_id, status: 0, body: '' });
+        });
+      break;
+    }
+    case 'set_timer': {
+      const prev = activeTimers.get(fx.timer_id);
+      if (prev) clearTimeout(prev);
+      const tid = setTimeout(() => {
+        activeTimers.delete(fx.timer_id);
+        sendBloodSyncEvent({ kind: 'timer', timer_id: fx.timer_id });
+      }, fx.delay_ms || 0);
+      activeTimers.set(fx.timer_id, tid);
+      break;
+    }
+    case 'clear_timer': {
+      const prev = activeTimers.get(fx.timer_id);
+      if (prev) { clearTimeout(prev); activeTimers.delete(fx.timer_id); }
+      break;
+    }
+    case 'persist_db':
+      schedulePersist();
+      break;
+    case 'emit_status':
+      self.postMessage({
+        event: 'reconcile_status',
+        data: {
+          phase: fx.phase || 'idle',
+          pending_count: fx.pending_count || 0,
+          live_session: Boolean(fx.live_session),
+          archived_next_page_token: fx.archived_next_page_token || '',
+          archived_loaded: Boolean(fx.archived_loaded),
+          error_msg: fx.error_msg || '',
+        },
+      });
+      break;
+    case 'emit_pull_applied':
+      self.postMessage({
+        event: 'pull_applied',
+        data: {
+          changed: Boolean(fx.changed),
+          new_inbox_count: fx.new_inbox_count || 0,
+          silent: Boolean(fx.silent),
+          is_progress_chunk: Boolean(fx.is_progress_chunk),
+          loaded: fx.loaded || 0,
+          total: fx.total || 0,
+          archived_next_page_token: fx.archived_next_page_token || '',
+          archived_loaded: Boolean(fx.archived_loaded),
+        },
+      });
+      break;
+    case 'emit_archived_state':
+      self.postMessage({
+        event: 'archived_state',
+        data: {
+          loading: Boolean(fx.loading),
+          loaded: Boolean(fx.archived_loaded),
+          next_page_token: fx.archived_next_page_token || '',
+          toast: fx.toast || '',
+        },
+      });
+      break;
+    case 'emit_clear_token':
+      self.postMessage({ event: 'clear_token', data: {} });
+      break;
+    case 'emit_sync_done': {
+      const resolve = pendingSyncs.get(fx.sync_id);
+      if (resolve) {
+        pendingSyncs.delete(fx.sync_id);
+        resolve({
+          ok: Boolean(fx.ok),
+          pushed: fx.pushed || 0,
+          pulled: fx.pulled || 0,
+          newInboxCount: fx.new_inbox_count || 0,
+          changed: Boolean(fx.changed),
+          unchangedCount: fx.unchanged_count || 0,
+          authRequired: Boolean(fx.auth_required),
+          errorMsg: fx.error_msg || '',
+        });
+      }
+      break;
+    }
+    case 'emit_profile_result': {
+      const resolve = pendingProfiles.get(fx.req_id);
+      if (resolve) {
+        pendingProfiles.delete(fx.req_id);
+        resolve({
+          ok: Boolean(fx.ok),
+          status: fx.status || 0,
+          email: fx.email || '',
+          error_msg: fx.error_msg || '',
+        });
+      }
+      break;
+    }
+  }
 }
 
 async function handleMethod(method, params = {}) {
   switch (method) {
     case 'init': {
       const [, savedDb] = await Promise.all([
-        loadWasm('./sift_worker.wasm?v=19'),
+        loadWasm('./sift_worker.wasm?v=20'),
         readIdbBytes().catch(() => new Uint8Array(0)),
       ]);
       const initPayload = JSON.stringify({
@@ -168,7 +278,6 @@ async function handleMethod(method, params = {}) {
           (outPtr, cap) => wasmExports.sift_worker_open(dbBuf.ptr, dbBuf.len, initBuf.ptr, initBuf.len, outPtr, cap),
           65536,
         );
-        // Preserve full 64-bit box handle without IEEE-754 precision loss.
         const handleMatch = rawJson.match(/"handle"\s*:\s*(\d+)/);
         workerHandle = handleMatch ? BigInt(handleMatch[1]) : 0n;
         const parsed = JSON.parse(rawJson);
@@ -207,10 +316,7 @@ async function handleMethod(method, params = {}) {
           (outPtr, cap) => wasmExports.sift_worker_query(workerHandle, reqBuf.ptr, reqBuf.len, outPtr, cap),
           131072,
         );
-        return {
-          snapshot,
-          exec_ms: `${(performance.now() - t0).toFixed(1)} ms`,
-        };
+        return { snapshot, exec_ms: `${(performance.now() - t0).toFixed(1)} ms` };
       } finally {
         freeBuf(reqBuf);
       }
@@ -236,73 +342,26 @@ async function handleMethod(method, params = {}) {
         freeBuf(buf);
       }
     }
-    case 'reconcileBootstrap': {
-      const reqBuf = writeStr(JSON.stringify({
-        inbox_refs: params.inbox_refs || [],
-        now_ms: params.now_ms || Date.now(),
-      }));
-      try {
-        const res = callOutJson(
-          (outPtr, cap) => wasmExports.sift_worker_reconcile_bootstrap(workerHandle, reqBuf.ptr, reqBuf.len, outPtr, cap),
-          16384,
-        );
-        if (res.bootstrapped > 0) schedulePersist();
-        return res;
-      } finally {
-        freeBuf(reqBuf);
-      }
+    case 'syncEvent': {
+      sendBloodSyncEvent(params);
+      return true;
     }
-    case 'reconcilePlanPush': {
-      return callOutJson(
-        (outPtr, cap) => wasmExports.sift_worker_reconcile_plan_push(workerHandle, outPtr, cap),
-        65536,
-      );
+    case 'syncNow': {
+      const sync_id = nextSyncId++;
+      return new Promise((resolve) => {
+        pendingSyncs.set(sync_id, resolve);
+        sendBloodSyncEvent({ kind: 'sync_now', sync_id, ...params });
+      });
     }
-    case 'reconcileAckPush': {
-      const reqBuf = writeStr(JSON.stringify(params));
-      try {
-        const res = callOutJson(
-          (outPtr, cap) => wasmExports.sift_worker_reconcile_ack_push(workerHandle, reqBuf.ptr, reqBuf.len, outPtr, cap),
-          4096,
-        );
-        schedulePersist();
-        return res;
-      } finally {
-        freeBuf(reqBuf);
-      }
+    case 'verifyProfile': {
+      const req_id = nextProfileReqId++;
+      return new Promise((resolve) => {
+        pendingProfiles.set(req_id, resolve);
+        sendBloodSyncEvent({ kind: 'verify_profile', req_id, access_token: params.access_token || '' });
+      });
     }
-    case 'reconcilePlanPull': {
-      const reqBuf = writeStr(JSON.stringify({
-        inbox_refs: params.inbox_refs || [],
-        inbox_truncated: Boolean(params.inbox_truncated),
-      }));
-      try {
-        return callOutJson(
-          (outPtr, cap) => wasmExports.sift_worker_reconcile_plan_pull(workerHandle, reqBuf.ptr, reqBuf.len, outPtr, cap),
-          131072,
-        );
-      } finally {
-        freeBuf(reqBuf);
-      }
-    }
-    case 'reconcileApplyPull': {
-      const reqBuf = writeStr(JSON.stringify(params));
-      try {
-        const res = callOutJson(
-          (outPtr, cap) => wasmExports.sift_worker_reconcile_apply_pull(workerHandle, reqBuf.ptr, reqBuf.len, outPtr, cap),
-          65536,
-        );
-        if (res.changed || res.pulled_count > 0 || params.account_email) {
-          schedulePersist();
-        }
-        return res;
-      } finally {
-        freeBuf(reqBuf);
-      }
-    }
-    case 'flushPersist': {
+    case 'flushPersist':
       return flushPersistNow();
-    }
     default:
       throw new Error(`Unknown mailbox worker method: ${method}`);
   }

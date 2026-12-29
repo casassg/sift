@@ -1,0 +1,772 @@
+namespace sift
+
+// Pure-Blood Gmail REST API v1 codec:
+// - Request builders (URLs, methods, JSON payloads, RFC 2822 base64url send)
+// - Response parsers (profile, paginated thread lists, sent recipients, errors)
+// - Recursive MIME part walker, base64url decoder, HTML entity decoder,
+//   non-content block stripper, From/email parser, and local time/day formatting.
+
+pub const GMAIL_API_BASE: str = "https://gmail.googleapis.com/gmail/v1/users/me"
+
+@derive(std.Json, Eq, Show)
+pub struct GmailHttpRequest {
+    pub method: str = "GET"
+    pub url: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GmailThreadListParsed {
+    pub refs: Vec<InboxThreadRef> = []
+    pub next_page_token: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GmailNormalizedThread {
+    pub thread: GmailRawThread
+    pub known_senders: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailApiErrorItem {
+    reason: str = ""
+    message: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailApiErrorObj {
+    code: i64 = 0
+    message: str = ""
+    status: str = ""
+    errors: Vec<GmailApiErrorItem> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailApiErrorEnvelope {
+    error: Option<GmailApiErrorObj> = Option.None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailProfileResp {
+    emailAddress: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailThreadRefWire {
+    id: str = ""
+    historyId: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailThreadListWire {
+    threads: Vec<GmailThreadRefWire> = []
+    nextPageToken: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailMsgRefWire {
+    id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailMsgListWire {
+    messages: Vec<GmailMsgRefWire> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailHeaderWire {
+    name: str = ""
+    value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailBodyWire {
+    data: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailPartWire {
+    mimeType: str = ""
+    headers: Vec<GmailHeaderWire> = []
+    body: Option<GmailBodyWire> = Option.None
+    parts: Vec<GmailPartWire> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailMessageWire {
+    id: str = ""
+    threadId: str = ""
+    snippet: str = ""
+    internalDate: str = ""
+    labelIds: Vec<str> = []
+    payload: Option<GmailPartWire> = Option.None
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailThreadWire {
+    id: str = ""
+    historyId: str = ""
+    messages: Vec<GmailMessageWire> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailModifyBody {
+    addLabelIds: Vec<str> = []
+    removeLabelIds: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct GmailSendBody {
+    raw: str = ""
+    threadId: Option<str> = Option.None
+}
+
+pub fn raw_gmail_id(sift_id: str) -> str {
+    if sift_id.starts_with("gm-") && sift_id.len() > 3 {
+        sift_id[3..sift_id.len()].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn url_encode_val(v: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, v)
+    out
+}
+
+pub fn gmail_profile_request() -> GmailHttpRequest {
+    GmailHttpRequest {
+        method: "GET"
+        url: "$GMAIL_API_BASE/profile"
+        body: ""
+    }
+}
+
+pub fn gmail_list_threads_request(query: str, max_results: u64, page_token: str) -> GmailHttpRequest {
+    let q_enc = url_encode_val(query)
+    let url = "$GMAIL_API_BASE/threads?maxResults=$max_results&q=$q_enc"
+    if !page_token.is_empty() {
+        let pt_enc = url_encode_val(page_token)
+        url = "$url&pageToken=$pt_enc"
+    }
+    GmailHttpRequest {
+        method: "GET"
+        url: move url
+        body: ""
+    }
+}
+
+pub fn gmail_get_thread_request(sift_id: str) -> GmailHttpRequest {
+    let raw = raw_gmail_id(sift_id)
+    let id_enc = url_encode_val(raw)
+    GmailHttpRequest {
+        method: "GET"
+        url: "$GMAIL_API_BASE/threads/$id_enc?format=full"
+        body: ""
+    }
+}
+
+pub fn gmail_list_sent_request(max_results: u64) -> GmailHttpRequest {
+    GmailHttpRequest {
+        method: "GET"
+        url: "$GMAIL_API_BASE/messages?maxResults=$max_results&q=in%3Asent"
+        body: ""
+    }
+}
+
+pub fn gmail_get_sent_meta_request(msg_id: str) -> GmailHttpRequest {
+    let id_enc = url_encode_val(msg_id)
+    GmailHttpRequest {
+        method: "GET"
+        url: "$GMAIL_API_BASE/messages/$id_enc?format=metadata&metadataHeaders=To&metadataHeaders=Cc"
+        body: ""
+    }
+}
+
+pub fn gmail_modify_labels_request(sift_id: str, add_ids: Vec<str>, remove_ids: Vec<str>) -> GmailHttpRequest {
+    let raw = raw_gmail_id(sift_id)
+    let id_enc = url_encode_val(raw)
+    let body = std.json.encode(GmailModifyBody {
+        addLabelIds: add_ids.clone()
+        removeLabelIds: remove_ids.clone()
+    })
+    GmailHttpRequest {
+        method: "POST"
+        url: "$GMAIL_API_BASE/threads/$id_enc/modify"
+        body: move body
+    }
+}
+
+pub fn gmail_send_message_request(op: PendingSend) -> GmailHttpRequest {
+    let subj = if op.subject.is_empty() { "(no subject)" } else { op.subject.clone() }
+    let rfc = "To: ${op.to_email}\r\nSubject: $subj\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nMIME-Version: 1.0\r\n\r\n${op.body}"
+    let rfc_bytes = std.bytes.of_str(rfc)
+    let raw_b64 = std.enc.base64_str(rfc_bytes.view_of(), .UrlNoPad)
+    let raw_tid = raw_gmail_id(op.thread_id)
+    let payload = GmailSendBody {
+        raw: move raw_b64
+        threadId: if raw_tid.is_empty() { .None } else { .Some(raw_tid) }
+    }
+    GmailHttpRequest {
+        method: "POST"
+        url: "$GMAIL_API_BASE/messages/send"
+        body: std.json.encode(payload)
+    }
+}
+
+pub fn parse_gmail_error_detail(body: str) -> str {
+    let dec = try std.json.decode<GmailApiErrorEnvelope>(body)
+    match dec {
+        .Ok(env) => match env.error {
+            .Some(err) => {
+                if !err.message.is_empty() {
+                    err.message
+                } else if !err.errors.is_empty() && !err.errors[0].reason.is_empty() {
+                    err.errors[0].reason.clone()
+                } else {
+                    err.status
+                }
+            },
+            .None => "",
+        },
+        .Err(_) => "",
+    }
+}
+
+pub fn parse_gmail_profile_email(body: str) -> str {
+    let dec = try std.json.decode<GmailProfileResp>(body)
+    match dec {
+        .Ok(p) => p.emailAddress,
+        .Err(_) => "",
+    }
+}
+
+pub fn parse_gmail_thread_list(body: str) -> GmailThreadListParsed {
+    let dec = try std.json.decode<GmailThreadListWire>(body)
+    match dec {
+        .Ok(w) => {
+            let refs: Vec<InboxThreadRef> = []
+            let seen: Set<str> = Set.new<str>()
+            for t in w.threads {
+                if t.id.is_empty() { continue }
+                let sid = "gm-${t.id}"
+                if seen.contains(sid) { continue }
+                seen.insert(sid.clone())
+                refs.push(InboxThreadRef {
+                    thread_id: move sid
+                    history_id: t.historyId.clone()
+                })
+            }
+            GmailThreadListParsed {
+                refs: move refs
+                next_page_token: w.nextPageToken
+            }
+        },
+        .Err(_) => GmailThreadListParsed {},
+    }
+}
+
+pub fn parse_gmail_sent_list(body: str) -> Vec<str> {
+    let dec = try std.json.decode<GmailMsgListWire>(body)
+    match dec {
+        .Ok(w) => {
+            let out: Vec<str> = []
+            for m in w.messages {
+                if !m.id.is_empty() { out.push(m.id.clone()) }
+            }
+            move out
+        },
+        .Err(_) => [],
+    }
+}
+
+priv fn is_email_char(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) ||
+    (c >= 65u8 && c <= 90u8) ||
+    (c >= 48u8 && c <= 57u8) ||
+    c == 46u8 || c == 95u8 || c == 37u8 || c == 43u8 || c == 45u8
+}
+
+pub fn extract_emails_from_header(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == 64u8 {
+            let start = i
+            while start > 0 && is_email_char(bytes[start - 1]) {
+                start -= 1
+            }
+            let end = i + 1
+            while end < n && is_email_char(bytes[end]) {
+                end += 1
+            }
+            if start < i && end > i + 1 {
+                let candidate = raw[start..end].clone()
+                if candidate.contains(".") {
+                    out.push(to_ascii_lower(candidate))
+                }
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    move out
+}
+
+pub fn parse_gmail_sent_recipients(body: str) -> Vec<str> {
+    let dec = try std.json.decode<GmailMessageWire>(body)
+    match dec {
+        .Ok(m) => match m.payload {
+            .Some(p) => {
+                let out: Vec<str> = []
+                for h in p.headers {
+                    let low = to_ascii_lower(h.name)
+                    if low == "to" || low == "cc" {
+                        let ems = extract_emails_from_header(h.value)
+                        for em in ems {
+                            out.push(em.clone())
+                        }
+                    }
+                }
+                move out
+            },
+            .None => [],
+        },
+        .Err(_) => [],
+    }
+}
+
+pub fn decode_base64url_str(input: str) -> str {
+    if input.is_empty() { return "" }
+    let bytes = std.bytes.of_str(input)
+    let dec = try std.enc.base64_decode_vec_with(bytes.view_of(), .UrlNoPad, .Lenient)
+    match dec {
+        .Ok(raw) => std.text.from_utf8_lossy(raw.view_of()),
+        .Err(_) => {
+            let dec2 = try std.enc.base64_decode_vec_with(bytes.view_of(), .Standard, .Lenient)
+            match dec2 {
+                .Ok(raw2) => std.text.from_utf8_lossy(raw2.view_of()),
+                .Err(_) => "",
+            }
+        },
+    }
+}
+
+priv fn parse_from_header(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return ("", "") }
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let lt: i64 = -1
+    let gt: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == 60u8 { lt = i.to_i64() }
+        if bytes[i] == 62u8 && lt >= 0 { gt = i.to_i64() }
+        i += 1
+    }
+    if lt >= 0 && gt > lt + 1 {
+        let lt_u = lt.to_u64()
+        let gt_u = gt.to_u64()
+        let email = trimmed[(lt_u + 1)..gt_u].trim()
+        let name_raw = trimmed[0..lt_u].trim()
+        let name = strip_outer_quotes(name_raw).trim()
+        if name.is_empty() {
+            (email.clone(), email)
+        } else {
+            (name, email)
+        }
+    } else {
+        (trimmed.clone(), trimmed)
+    }
+}
+
+priv fn strip_outer_quotes(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        s[1..(s.len() - 1)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in bytes {
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8).to_u64() + 10
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8).to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = acc * 16 + d
+    }
+    .Some(acc)
+}
+
+priv fn push_codepoint_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp == 0 || cp > 0x10FFFF { return }
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub fn decode_html_entities(input: str) -> str {
+    if !input.contains("&") { return input.clone() }
+    let bytes = std.bytes.of_str(input)
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == 38u8 {
+            let semi = i + 1
+            let limit = if i + 12 < n { i + 12 } else { n }
+            while semi < limit && bytes[semi] != 59u8 && bytes[semi] != 38u8 && bytes[semi] != 32u8 {
+                semi += 1
+            }
+            if semi < limit && bytes[semi] == 59u8 {
+                let ent = input[(i + 1)..semi].clone()
+                let matched = true
+                if ent == "amp" { out.push(38u8) }
+                else if ent == "lt" { out.push(60u8) }
+                else if ent == "gt" { out.push(62u8) }
+                else if ent == "quot" { out.push(34u8) }
+                else if ent == "apos" { out.push(39u8) }
+                else if ent == "nbsp" { out.push(32u8) }
+                else if ent.starts_with("#x") || ent.starts_with("#X") {
+                    if parse_hex_u64(ent[2..ent.len()].clone()) is .Some(cp) {
+                        push_codepoint_utf8(mut out, cp)
+                    } else {
+                        matched = false
+                    }
+                } else if ent.starts_with("#") {
+                    if parse_u64_ascii(ent[1..ent.len()].clone()) is .Some(cp) {
+                        push_codepoint_utf8(mut out, cp)
+                    } else {
+                        matched = false
+                    }
+                } else {
+                    matched = false
+                }
+                if matched {
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn match_ascii_ci_at(bytes: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > bytes.len() { return false }
+    let k: u64 = 0
+    while k < needle.len() {
+        let b = bytes[pos + k]
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32 } else { b }
+        if lb != needle[k] { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn find_ascii_ci_from(bytes: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > bytes.len() { return .None }
+    let i = start
+    let last = bytes.len() - needle.len()
+    while i <= last {
+        if match_ascii_ci_at(bytes, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_tag_boundary(b: u8) -> bool {
+    b == 62u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8
+}
+
+pub fn strip_non_content_html_blocks(html: str) -> str {
+    if html.is_empty() { return "" }
+    let bytes = std.bytes.of_str(html)
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let comment_open = std.bytes.of_str("<!--")
+    let comment_close = std.bytes.of_str("-->")
+    let head_open = std.bytes.of_str("<head")
+    let head_close = std.bytes.of_str("</head>")
+    let style_open = std.bytes.of_str("<style")
+    let style_close = std.bytes.of_str("</style>")
+    let script_open = std.bytes.of_str("<script")
+    let script_close = std.bytes.of_str("</script>")
+    let noscript_open = std.bytes.of_str("<noscript")
+    let noscript_close = std.bytes.of_str("</noscript>")
+
+    while i < n {
+        if bytes[i] == 60u8 {
+            if match_ascii_ci_at(bytes.view_of(), i, comment_open.view_of()) {
+                match find_ascii_ci_from(bytes.view_of(), i + 4, comment_close.view_of()) {
+                    .Some(end_pos) => { i = end_pos + 3; continue },
+                    .None => { break },
+                }
+            }
+            if match_ascii_ci_at(bytes.view_of(), i, head_open.view_of()) && i + 5 < n && is_tag_boundary(bytes[i + 5]) {
+                match find_ascii_ci_from(bytes.view_of(), i + 5, head_close.view_of()) {
+                    .Some(end_pos) => { i = end_pos + 7; continue },
+                    .None => { break },
+                }
+            }
+            if match_ascii_ci_at(bytes.view_of(), i, style_open.view_of()) && i + 6 < n && is_tag_boundary(bytes[i + 6]) {
+                match find_ascii_ci_from(bytes.view_of(), i + 6, style_close.view_of()) {
+                    .Some(end_pos) => { i = end_pos + 8; continue },
+                    .None => { break },
+                }
+            }
+            if match_ascii_ci_at(bytes.view_of(), i, script_open.view_of()) && i + 7 < n && is_tag_boundary(bytes[i + 7]) {
+                match find_ascii_ci_from(bytes.view_of(), i + 7, script_close.view_of()) {
+                    .Some(end_pos) => { i = end_pos + 9; continue },
+                    .None => { break },
+                }
+            }
+            if match_ascii_ci_at(bytes.view_of(), i, noscript_open.view_of()) && i + 9 < n && is_tag_boundary(bytes[i + 9]) {
+                match find_ascii_ci_from(bytes.view_of(), i + 9, noscript_close.view_of()) {
+                    .Some(end_pos) => { i = end_pos + 11; continue },
+                    .None => { break },
+                }
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+priv fn collect_mime_parts(part: GmailPartWire, mut html_out: str, mut plain_out: str) {
+    let mime = to_ascii_lower(part.mimeType)
+    if part.body is .Some(b) && !b.data.is_empty() {
+        if mime == "text/html" && html_out.is_empty() {
+            html_out = decode_base64url_str(b.data)
+        } else if mime == "text/plain" && plain_out.is_empty() {
+            plain_out = decode_base64url_str(b.data)
+        }
+    }
+    for child in part.parts {
+        collect_mime_parts(child, mut html_out, mut plain_out)
+    }
+}
+
+priv fn extract_message_body(payload: Option<GmailPartWire>) -> str {
+    let .Some(root) = payload else { return "" }
+    let html = ""
+    let plain = ""
+    collect_mime_parts(root, mut html, mut plain)
+    if !html.is_empty() {
+        let cleaned = strip_non_content_html_blocks(html)
+        if !cleaned.is_empty() { return cleaned }
+    }
+    if !plain.is_empty() { return plain }
+    if root.body is .Some(b) && !b.data.is_empty() {
+        let raw = decode_base64url_str(b.data)
+        if to_ascii_lower(root.mimeType).contains("html") {
+            return strip_non_content_html_blocks(raw)
+        }
+        return raw
+    }
+    ""
+}
+
+priv fn header_val(headers: [GmailHeaderWire], target_lower: str) -> str {
+    for h in headers {
+        if to_ascii_lower(h.name) == target_lower {
+            return h.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn month_short(m: u8) -> str {
+    match m {
+        1u8 => "Jan",
+        2u8 => "Feb",
+        3u8 => "Mar",
+        4u8 => "Apr",
+        5u8 => "May",
+        6u8 => "Jun",
+        7u8 => "Jul",
+        8u8 => "Aug",
+        9u8 => "Sep",
+        10u8 => "Oct",
+        11u8 => "Nov",
+        _ => "Dec",
+    }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+pub fn format_gmail_time_and_day(ms: i64, now_ms: i64, tz_offset_mins: i64) -> (str, str) {
+    if ms <= 0 { return ("Recent", "Today") }
+    let day_ms: i64 = 86_400_000
+    // JS getTimezoneOffset() is minutes behind UTC (e.g. PST = +480), so local = utc - tz_offset_mins * 60_000.
+    let offset_ms = tz_offset_mins * 60_000
+    let local_ms = ms - offset_ms
+    let local_now = now_ms - offset_ms
+    let msg_day = floor_div(local_ms, day_ms)
+    let now_day = floor_div(local_now, day_ms)
+
+    let day_group = if msg_day >= now_day {
+        "Today"
+    } else if msg_day == now_day - 1 {
+        "Yesterday"
+    } else if msg_day >= now_day - 6 {
+        "This week"
+    } else {
+        "Earlier"
+    }
+
+    let time_label = if msg_day == now_day {
+        let ms_in_day = local_ms - msg_day * day_ms
+        let mins_total = ms_in_day / 60_000
+        let h24 = (mins_total / 60) % 24
+        let mins = mins_total % 60
+        let ampm = if h24 >= 12 { "PM" } else { "AM" }
+        let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+        let min_pad = if mins < 10 { "0$mins" } else { "$mins" }
+        "$h12:$min_pad $ampm"
+    } else if msg_day >= std.time.CIVIL_MIN_DAY && msg_day <= std.time.CIVIL_MAX_DAY {
+        let d = std.time.civil_from_days(msg_day)
+        let mon = month_short(d.month)
+        let day_num: u64 = d.day.to_u64()
+        "$mon $day_num"
+    } else {
+        "Recent"
+    }
+
+    (time_label, day_group)
+}
+
+pub fn normalize_gmail_thread_json(body: str, now_ms: i64, tz_offset_mins: i64) -> Option<GmailNormalizedThread> {
+    let dec = try std.json.decode<GmailThreadWire>(body)
+    let .Ok(th) = dec else { return .None }
+    if th.id.is_empty() || th.messages.is_empty() { return .None }
+
+    let known_set: Set<str> = Set.new<str>()
+    let known: Vec<str> = []
+    let label_set: Set<str> = Set.new<str>()
+    let labels: Vec<str> = []
+    let has_unsub = false
+
+    for msg in th.messages {
+        let is_sent = false
+        for l in msg.labelIds {
+            if l == "SENT" { is_sent = true }
+            if !label_set.contains(l) {
+                label_set.insert(l.clone())
+                labels.push(l.clone())
+            }
+        }
+        if msg.payload is .Some(p) {
+            if !header_val(p.headers.view_of(), "list-unsubscribe").is_empty() {
+                has_unsub = true
+            }
+            if is_sent {
+                let to_ems = extract_emails_from_header(header_val(p.headers.view_of(), "to"))
+                for em in to_ems {
+                    if !known_set.contains(em) { known_set.insert(em.clone()); known.push(em.clone()) }
+                }
+                let cc_ems = extract_emails_from_header(header_val(p.headers.view_of(), "cc"))
+                for em in cc_ems {
+                    if !known_set.contains(em) { known_set.insert(em.clone()); known.push(em.clone()) }
+                }
+            }
+        }
+    }
+
+    let latest_idx = th.messages.len() - 1
+    let latest = th.messages[latest_idx]
+    let first = th.messages[0]
+    let latest_headers: Vec<GmailHeaderWire> = match latest.payload {
+        .Some(p) => p.headers.clone(),
+        .None => [],
+    }
+    let first_headers: Vec<GmailHeaderWire> = match first.payload {
+        .Some(p) => p.headers.clone(),
+        .None => [],
+    }
+
+    let (from_name, from_email) = parse_from_header(header_val(latest_headers.view_of(), "from"))
+    let to_email = header_val(latest_headers.view_of(), "to")
+    let raw_subj = header_val(latest_headers.view_of(), "subject")
+    let subj_src = if raw_subj.is_empty() { header_val(first_headers.view_of(), "subject") } else { raw_subj }
+    let subject = decode_html_entities(if subj_src.is_empty() { "(no subject)" } else { subj_src })
+    let internal_ms = match parse_u64_ascii(latest.internalDate) {
+        .Some(v) => v.to_i64(),
+        .None => now_ms,
+    }
+    let snippet = decode_html_entities(latest.snippet)
+    let body_text = extract_message_body(latest.payload)
+    let final_body = if body_text.is_empty() { snippet.clone() } else { body_text }
+    let (time_label, day_group) = format_gmail_time_and_day(internal_ms, now_ms, tz_offset_mins)
+    let final_snippet = if !snippet.is_empty() {
+        snippet
+    } else if final_body.len() > 140 {
+        final_body[0..140].clone()
+    } else {
+        final_body.clone()
+    }
+
+    .Some(GmailNormalizedThread {
+        thread: GmailRawThread {
+            id: "gm-${th.id}"
+            history_id: th.historyId.clone()
+            subject: move subject
+            from_name: move from_name
+            from_email: move from_email
+            to_email: move to_email
+            snippet: move final_snippet
+            body: move final_body
+            has_unsubscribe: has_unsub
+            internal_date_ms: internal_ms
+            time_label: move time_label
+            day_group: move day_group
+            label_ids: move labels
+        }
+        known_senders: move known
+    })
+}

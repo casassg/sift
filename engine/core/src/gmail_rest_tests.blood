@@ -1,0 +1,58 @@
+namespace sift
+
+test "gmail_send_message_request encodes RFC 2822 base64url payload" {
+    let req = gmail_send_message_request(PendingSend {
+        id: "ps-1"
+        to_email: "maya@example.com"
+        subject: "Re: Launch"
+        body: "Sounds great!"
+        thread_id: "gm-abc123"
+    })
+    assert req.method == "POST"
+    assert req.url == "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+    assert req.body.contains("\"threadId\":\"abc123\"")
+    assert req.body.contains("\"raw\":\"")
+}
+
+test "gmail_list_threads_request URL-encodes query and pageToken" {
+    let req = gmail_list_threads_request("in:inbox", 500, "tok+1/2")
+    assert req.method == "GET"
+    assert req.url.contains("maxResults=500")
+    assert req.url.contains("q=in%3Ainbox")
+    assert req.url.contains("pageToken=tok%2B1%2F2")
+}
+
+test "normalize_gmail_thread_json decodes multipart MIME, strips script/style, decodes entities" {
+    // base64url("<style>body{color:red}</style><script>alert(1)</script><p>Hello &amp; welcome</p>")
+    let html_b64 = std.enc.base64_str(
+        std.bytes.of_str("<style>body{color:red}</style><script>alert(1)</script><p>Hello &amp; welcome</p>").view_of(),
+        .UrlNoPad,
+    )
+    let raw_json = "{\"id\":\"t42\",\"historyId\":\"9901\",\"messages\":[{\"id\":\"m1\",\"threadId\":\"t42\",\"snippet\":\"Hello &amp; welcome &#39;26\",\"internalDate\":\"1766950000000\",\"labelIds\":[\"INBOX\",\"UNREAD\",\"STARRED\"],\"payload\":{\"mimeType\":\"multipart/alternative\",\"headers\":[{\"name\":\"From\",\"value\":\"\\\"Maya Lin\\\" <maya@sift.dev>\"},{\"name\":\"To\",\"value\":\"gerard@example.com\"},{\"name\":\"Subject\",\"value\":\"Q1 &amp; Q2 Plan\"},{\"name\":\"List-Unsubscribe\",\"value\":\"<mailto:unsub@sift.dev>\"}],\"parts\":[{\"mimeType\":\"text/html\",\"body\":{\"data\":\"$html_b64\"}}]}}]}"
+    let norm_opt = normalize_gmail_thread_json(raw_json, 1766950000000, 0)
+    assert norm_opt is .Some(_)
+    let .Some(norm) = norm_opt else { return }
+    assert norm.thread.id == "gm-t42"
+    assert norm.thread.history_id == "9901"
+    assert norm.thread.subject == "Q1 & Q2 Plan"
+    assert norm.thread.snippet == "Hello & welcome '26"
+    assert norm.thread.from_name == "Maya Lin"
+    assert norm.thread.from_email == "maya@sift.dev"
+    assert norm.thread.has_unsubscribe
+    assert norm.thread.body == "<p>Hello &amp; welcome</p>"
+    assert norm.thread.day_group == "Today"
+}
+
+test "parse_gmail_error_detail extracts Google API 403 message" {
+    let err_json = "{\"error\":{\"code\":403,\"message\":\"Request had insufficient authentication scopes.\",\"status\":\"PERMISSION_DENIED\"}}"
+    assert parse_gmail_error_detail(err_json) == "Request had insufficient authentication scopes."
+}
+
+test "parse_gmail_thread_list deduplicates and prefixes gm- ids" {
+    let list_json = "{\"threads\":[{\"id\":\"a1\",\"historyId\":\"10\"},{\"id\":\"a1\",\"historyId\":\"10\"},{\"id\":\"b2\",\"historyId\":\"20\"}],\"nextPageToken\":\"p2\"}"
+    let parsed = parse_gmail_thread_list(list_json)
+    assert parsed.refs.len() == 2
+    assert parsed.refs[0].thread_id == "gm-a1"
+    assert parsed.refs[1].history_id == "20"
+    assert parsed.next_page_token == "p2"
+}

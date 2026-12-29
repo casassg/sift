@@ -1,0 +1,1115 @@
+namespace sift_worker
+
+// Complete pure-Blood async Gmail reconciler & REST fetcher state machine.
+// Runs inside `sift_worker.wasm` (Web Worker): emits `SyncEffect` commands for
+// the tiny JS host (`fetch` + `setTimeout` + `postMessage`) and processes
+// `SyncInput` events (`start`, `set_token`, `sync_now`, `poke`, `load_archived`,
+// `visibility`, `online`, `timer`, `http_res`, `verify_profile`).
+
+pub const TIMER_POLL: u32 = 1u32
+pub const TIMER_POKE: u32 = 2u32
+pub const TIMER_BACKOFF: u32 = 3u32
+pub const TIMER_EXPIRY: u32 = 4u32
+pub const TIMER_RETRY_429: u32 = 5u32
+
+pub const POLL_INTERVAL_MS: u32 = 30000u32
+pub const POKE_DEBOUNCE_MS: u32 = 250u32
+pub const MAX_INBOX_PAGES: u64 = 5
+pub const INBOX_PAGE_SIZE: u64 = 500
+pub const FETCH_CONCURRENCY: u64 = 12
+pub const FETCH_CHUNK_SIZE: u64 = 48
+
+@derive(Copy, Eq, Show)
+pub enum SyncPhase {
+    Idle,
+    BootstrapList,
+    PushSends,
+    PushLabels,
+    PullList,
+    FetchSentList,
+    FetchSentMeta,
+    FetchInboxChunks,
+    FetchExternalMissing,
+    FetchArchiveList,
+    FetchArchiveThreads,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpTag {
+    Profile,
+    BootstrapList,
+    PushSend,
+    PushLabel,
+    PullList,
+    SentList,
+    SentMeta,
+    InboxThread,
+    ExternalThread,
+    ArchiveList,
+    ArchiveThread,
+}
+
+@derive(Eq, Show)
+pub struct InFlightReq {
+    pub req_id: u32
+    pub tag: HttpTag
+    pub target_id: str = ""
+    pub retries: u8 = 0u8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncInput {
+    pub kind: str = ""
+    pub now_ms: i64 = 0
+    pub tz_offset_mins: i64 = 0
+    pub req_id: u32 = 0u32
+    pub timer_id: u32 = 0u32
+    pub status: i64 = 0
+    pub body: str = ""
+    pub access_token: str = ""
+    pub email: str = ""
+    pub expires_at: i64 = 0
+    pub visible: bool = true
+    pub pull: bool = true
+    pub full_archive: bool = false
+    pub silent: bool = true
+    pub force_account_email: str = ""
+    pub sync_id: u32 = 0u32
+    pub interactive: bool = true
+    pub search_query: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncEffect {
+    pub kind: str
+    pub req_id: u32 = 0u32
+    pub method: str = ""
+    pub url: str = ""
+    pub auth_token: str = ""
+    pub body: str = ""
+    pub timer_id: u32 = 0u32
+    pub delay_ms: u32 = 0u32
+    pub phase: str = ""
+    pub pending_count: u64 = 0
+    pub live_session: bool = false
+    pub archived_next_page_token: str = ""
+    pub archived_loaded: bool = false
+    pub error_msg: str = ""
+    pub changed: bool = false
+    pub new_inbox_count: u64 = 0
+    pub silent: bool = true
+    pub is_progress_chunk: bool = false
+    pub loaded: u64 = 0
+    pub total: u64 = 0
+    pub loading: bool = false
+    pub toast: str = ""
+    pub sync_id: u32 = 0u32
+    pub ok: bool = true
+    pub pushed: u64 = 0
+    pub pulled: u64 = 0
+    pub unchanged_count: u64 = 0
+    pub auth_required: bool = false
+    pub status: i64 = 0
+    pub email: str = ""
+}
+
+pub struct SyncEngine {
+    pub started: bool = false
+    pub visible: bool = true
+    pub tz_offset_mins: i64 = 0
+    pub access_token: str = ""
+    pub session_email: str = ""
+    pub token_expires_at: i64 = 0
+    pub next_req_id: u32 = 1u32
+    pub backoff_step: u64 = 0
+
+    // Active cycle state
+    pub phase: SyncPhase = .Idle
+    pub active_sync_ids: Vec<u32> = []
+    pub active_pull: bool = true
+    pub active_full_archive: bool = false
+    pub active_silent: bool = true
+    pub active_email: str = ""
+    pub active_is_archive_only: bool = false
+    pub active_archive_interactive: bool = true
+    pub active_archive_search: str = ""
+
+    // Queued next cycle (single-flight)
+    pub queued_run: bool = false
+    pub queued_sync_ids: Vec<u32> = []
+    pub queued_pull: bool = false
+    pub queued_full_archive: bool = false
+    pub queued_silent: bool = true
+    pub queued_email: str = ""
+
+    // Cycle working buffers
+    pub page_count: u64 = 0
+    pub inbox_refs: Vec<sift.InboxThreadRef> = []
+    pub inbox_truncated: bool = false
+    pub have_cached_refs: bool = false
+    pub pending_sends: Vec<sift.PendingSend> = []
+    pub send_idx: u64 = 0
+    pub drift_ops: Vec<sift.LabelDriftOp> = []
+    pub drift_idx: u64 = 0
+    pub pushed: u64 = 0
+    pub pulled: u64 = 0
+    pub new_inbox: u64 = 0
+    pub any_changed: bool = false
+    pub unchanged_count: u64 = 0
+    pub is_first_chunk: bool = false
+
+    // Sent known senders
+    pub sent_msg_ids: Vec<str> = []
+    pub sent_cursor: u64 = 0
+    pub sent_known: Vec<str> = []
+
+    // Chunked thread fetching
+    pub to_fetch_ids: Vec<str> = []
+    pub fetch_chunk_offset: u64 = 0
+    pub fetch_chunk_cursor: u64 = 0
+    pub fetch_chunk_end: u64 = 0
+    pub chunk_threads: Vec<sift.GmailRawThread> = []
+    pub chunk_deleted: Vec<str> = []
+    pub chunk_known: Vec<str> = []
+    pub external_missing_ids: Vec<str> = []
+    pub archive_fetch_ids: Vec<str> = []
+    pub archive_next_page_token: str = ""
+    pub archive_loaded: bool = false
+    pub pending_429_ids: Vec<str> = []
+    pub pending_429_tag: HttpTag = .InboxThread
+
+    // In-flight HTTP requests
+    pub inflight: Vec<InFlightReq> = []
+}
+
+priv fn has_live_token(se: SyncEngine, now_ms: i64) -> bool {
+    if se.access_token.is_empty() { return false }
+    if se.token_expires_at > 0 && now_ms >= se.token_expires_at { return false }
+    true
+}
+
+priv fn alloc_req_id(mut se: SyncEngine) -> u32 {
+    let id = se.next_req_id
+    se.next_req_id += 1u32
+    id
+}
+
+priv fn emit_http(mut se: SyncEngine, tag: HttpTag, target_id: str, move req: sift.GmailHttpRequest, token: str, retries: u8, mut out: Vec<SyncEffect>) {
+    let rid = alloc_req_id(mut se)
+    se.inflight.push(InFlightReq {
+        req_id: rid
+        tag: tag
+        target_id: target_id.clone()
+        retries: retries
+    })
+    out.push(SyncEffect {
+        kind: "http_fetch"
+        req_id: rid
+        method: req.method
+        url: req.url
+        auth_token: token.clone()
+        body: req.body
+    })
+}
+
+priv fn emit_status(w: WorkerHandle, phase_name: str, now_ms: i64, err_msg: str, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    let pending = compute_pending_count(w)
+    out.push(SyncEffect {
+        kind: "emit_status"
+        phase: phase_name.clone()
+        pending_count: pending
+        live_session: has_live_token(w.sync, now_ms)
+        archived_next_page_token: w.sync.archive_next_page_token.clone()
+        archived_loaded: w.sync.archive_loaded
+        error_msg: err_msg.clone()
+    })
+}
+
+priv fn schedule_expiry_timer(se: SyncEngine, gmail_connected: bool, now_ms: i64, mut out: Vec<SyncEffect>) {
+    out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_EXPIRY })
+    if !se.started || !gmail_connected || !has_live_token(se, now_ms) || se.token_expires_at <= 0 {
+        return
+    }
+    let diff = se.token_expires_at - now_ms
+    let clamped: u32 = if diff <= 0 {
+        0u32
+    } else if diff > 2147483640 {
+        2147483640u32
+    } else {
+        diff.to_u32()
+    }
+    out.push(SyncEffect { kind: "set_timer", timer_id: TIMER_EXPIRY, delay_ms: clamped })
+}
+
+priv fn schedule_poll_timer(se: SyncEngine, gmail_connected: bool, mut out: Vec<SyncEffect>) {
+    if se.started && se.visible && gmail_connected {
+        out.push(SyncEffect { kind: "set_timer", timer_id: TIMER_POLL, delay_ms: POLL_INTERVAL_MS })
+    } else {
+        out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_POLL })
+    }
+}
+
+priv fn backoff_delay_ms(step: u64) -> u32 {
+    if step == 0 { 5000u32 }
+    else if step == 1 { 15000u32 }
+    else if step == 2 { 30000u32 }
+    else { 60000u32 }
+}
+
+priv fn take_inflight(mut se: SyncEngine, req_id: u32) -> Option<InFlightReq> {
+    let found: Option<InFlightReq> = .None
+    let next: Vec<InFlightReq> = []
+    for r in move std.mem.take(mut se.inflight) {
+        if r.req_id == req_id && found is .None {
+            found = .Some(move r)
+        } else {
+            next.push(move r)
+        }
+    }
+    se.inflight = move next
+    found
+}
+
+priv fn reset_cycle_buffers(mut se: SyncEngine) {
+    se.page_count = 0
+    se.inbox_refs = []
+    se.inbox_truncated = false
+    se.have_cached_refs = false
+    se.pending_sends = []
+    se.send_idx = 0
+    se.drift_ops = []
+    se.drift_idx = 0
+    se.pushed = 0
+    se.pulled = 0
+    se.new_inbox = 0
+    se.any_changed = false
+    se.unchanged_count = 0
+    se.is_first_chunk = false
+    se.sent_msg_ids = []
+    se.sent_cursor = 0
+    se.sent_known = []
+    se.to_fetch_ids = []
+    se.fetch_chunk_offset = 0
+    se.fetch_chunk_cursor = 0
+    se.fetch_chunk_end = 0
+    se.chunk_threads = []
+    se.chunk_deleted = []
+    se.chunk_known = []
+    se.external_missing_ids = []
+    se.archive_fetch_ids = []
+    se.pending_429_ids = []
+    // Drop non-profile in-flight requests if any remained.
+    let keep: Vec<InFlightReq> = []
+    for r in move std.mem.take(mut se.inflight) {
+        if r.tag == .Profile { keep.push(move r) }
+    }
+    se.inflight = move keep
+}
+
+priv fn finish_cycle(mut w: WorkerHandle, ok: bool, auth_req: bool, err_msg: str, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    let sync_ids = move std.mem.take(mut w.sync.active_sync_ids)
+    let pushed = w.sync.pushed
+    let pulled = w.sync.pulled
+    let new_inbox = w.sync.new_inbox
+    let changed = w.sync.any_changed
+    let unchanged = w.sync.unchanged_count
+    let was_archive_only = w.sync.active_is_archive_only
+    let was_interactive = w.sync.active_archive_interactive
+
+    w.sync.phase = .Idle
+    w.sync.active_is_archive_only = false
+    reset_cycle_buffers(mut w.sync)
+
+    if was_archive_only {
+        if !ok {
+            out.push(SyncEffect {
+                kind: "emit_archived_state"
+                loading: false
+                archived_loaded: false
+                archived_next_page_token: w.sync.archive_next_page_token.clone()
+                toast: if was_interactive { err_msg.clone() } else { "" }
+            })
+        }
+    } else {
+        if auth_req {
+            w.sync.access_token = ""
+            w.sync.token_expires_at = 0
+            out.push(SyncEffect { kind: "emit_clear_token" })
+            out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_EXPIRY })
+            emit_status(w, "needs_auth", now_ms, err_msg, mut out)
+        } else if !ok {
+            let delay = backoff_delay_ms(w.sync.backoff_step)
+            w.sync.backoff_step += 1
+            out.push(SyncEffect { kind: "set_timer", timer_id: TIMER_BACKOFF, delay_ms: delay })
+            emit_status(w, "backoff", now_ms, err_msg, mut out)
+        } else {
+            w.sync.backoff_step = 0
+            out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_BACKOFF })
+            schedule_expiry_timer(w.sync, w.state.gmail_connected, now_ms, mut out)
+            emit_status(w, "idle", now_ms, "", mut out)
+        }
+
+        for sid in sync_ids {
+            out.push(SyncEffect {
+                kind: "emit_sync_done"
+                sync_id: sid
+                ok: ok
+                pushed: pushed
+                pulled: pulled
+                new_inbox_count: new_inbox
+                changed: changed
+                unchanged_count: unchanged
+                auth_required: auth_req
+                error_msg: err_msg.clone()
+            })
+        }
+    }
+
+    if w.sync.queued_run && w.sync.phase == .Idle {
+        start_queued_cycle(mut w, now_ms, mut out)
+    }
+}
+
+priv fn start_queued_cycle(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    w.sync.queued_run = false
+    w.sync.active_sync_ids = move std.mem.take(mut w.sync.queued_sync_ids)
+    w.sync.active_pull = w.sync.queued_pull
+    w.sync.active_full_archive = w.sync.queued_full_archive
+    w.sync.active_silent = w.sync.queued_silent
+    w.sync.active_email = w.sync.queued_email.clone()
+    w.sync.active_is_archive_only = false
+
+    w.sync.queued_pull = false
+    w.sync.queued_full_archive = false
+    w.sync.queued_silent = true
+    w.sync.queued_email = ""
+
+    let connected = w.state.gmail_connected || !w.sync.active_email.is_empty()
+    if !connected {
+        finish_cycle(mut w, true, false, "", now_ms, mut out)
+        return
+    }
+    if !has_live_token(w.sync, now_ms) {
+        finish_cycle(mut w, false, true, "Gmail session expired.", now_ms, mut out)
+        return
+    }
+
+    if w.sync.active_email.is_empty() {
+        w.sync.active_email = if !w.state.account_email.is_empty() {
+            w.state.account_email.clone()
+        } else {
+            w.sync.session_email.clone()
+        }
+    }
+
+    reset_cycle_buffers(mut w.sync)
+    w.sync.is_first_chunk = !w.state.gmail_connected
+    emit_status(w, "reconciling", now_ms, "", mut out)
+
+    if w.state.gmail_connected {
+        w.sync.phase = .BootstrapList
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_list_threads_request("in:inbox", INBOX_PAGE_SIZE, "")
+        emit_http(mut w.sync, .BootstrapList, "", move req, tok, 0u8, mut out)
+    } else {
+        begin_push_phase(mut w, now_ms, mut out)
+    }
+}
+
+priv fn begin_push_phase(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    let plan = worker_plan_push_impl(w)
+    w.sync.pending_sends = move plan.pending_sends
+    w.sync.drift_ops = move plan.ops
+    w.sync.send_idx = 0
+    w.sync.drift_idx = 0
+    step_push_sends(mut w, now_ms, mut out)
+}
+
+priv fn step_push_sends(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if w.sync.send_idx < w.sync.pending_sends.len() {
+        w.sync.phase = .PushSends
+        let op = w.sync.pending_sends[w.sync.send_idx].clone()
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_send_message_request(op)
+        emit_http(mut w.sync, .PushSend, op.id, move req, tok, 0u8, mut out)
+    } else {
+        step_push_labels(mut w, now_ms, mut out)
+    }
+}
+
+priv fn step_push_labels(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if w.sync.drift_idx < w.sync.drift_ops.len() {
+        w.sync.phase = .PushLabels
+        let op = w.sync.drift_ops[w.sync.drift_idx].clone()
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_modify_labels_request(op.thread_id, op.add_label_ids, op.remove_label_ids)
+        emit_http(mut w.sync, .PushLabel, op.thread_id, move req, tok, 0u8, mut out)
+    } else if !w.sync.active_pull {
+        finish_cycle(mut w, true, false, "", now_ms, mut out)
+    } else {
+        begin_pull_list_phase(mut w, now_ms, mut out)
+    }
+}
+
+priv fn begin_pull_list_phase(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if w.sync.have_cached_refs && w.sync.pushed == 0 {
+        plan_pull_and_fetch(mut w, now_ms, mut out)
+    } else {
+        w.sync.phase = .PullList
+        w.sync.page_count = 0
+        w.sync.inbox_refs = []
+        w.sync.inbox_truncated = false
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_list_threads_request("in:inbox", INBOX_PAGE_SIZE, "")
+        emit_http(mut w.sync, .PullList, "", move req, tok, 0u8, mut out)
+    }
+}
+
+priv fn plan_pull_and_fetch(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    let plan = worker_plan_pull_impl(w, WorkerPlanPullRequest {
+        inbox_refs: w.sync.inbox_refs.clone()
+        inbox_truncated: w.sync.inbox_truncated
+    })
+    if plan.blocked_by_local_drift {
+        finish_cycle(mut w, true, false, "", now_ms, mut out)
+        return
+    }
+    w.sync.unchanged_count = plan.unchanged_count
+    w.sync.to_fetch_ids = move plan.to_fetch_ids
+    w.sync.external_missing_ids = move plan.external_missing_ids
+
+    if !w.state.gmail_connected || w.sync.active_full_archive {
+        w.sync.phase = .FetchSentList
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_list_sent_request(60)
+        emit_http(mut w.sync, .SentList, "", move req, tok, 0u8, mut out)
+    } else {
+        begin_inbox_fetch_or_next(mut w, now_ms, mut out)
+    }
+}
+
+priv fn begin_inbox_fetch_or_next(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if !w.sync.to_fetch_ids.is_empty() {
+        w.sync.phase = .FetchInboxChunks
+        w.sync.fetch_chunk_offset = 0
+        start_next_fetch_chunk(mut w, .InboxThread, mut out)
+    } else if w.sync.is_first_chunk {
+        let apply = worker_apply_pull_impl(mut w, WorkerApplyPullRequest {
+            account_email: w.sync.active_email.clone()
+            known_senders: w.sync.sent_known.clone()
+            fetched_threads: []
+            deleted_ids: []
+            now_ms: now_ms
+            is_initial_chunk: true
+            silent: w.sync.active_silent
+        })
+        w.sync.is_first_chunk = false
+        w.sync.any_changed = true
+        out.push(SyncEffect { kind: "persist_db" })
+        out.push(SyncEffect {
+            kind: "emit_pull_applied"
+            changed: apply.changed || true
+            new_inbox_count: 0
+            silent: w.sync.active_silent
+            is_progress_chunk: false
+            loaded: 0
+            total: 0
+            archived_next_page_token: w.sync.archive_next_page_token.clone()
+            archived_loaded: w.sync.archive_loaded
+        })
+        begin_external_missing_or_next(mut w, now_ms, mut out)
+    } else {
+        begin_external_missing_or_next(mut w, now_ms, mut out)
+    }
+}
+
+priv fn start_next_fetch_chunk(mut w: WorkerHandle, tag: HttpTag, mut out: Vec<SyncEffect>) {
+    let total = if tag == .InboxThread {
+        w.sync.to_fetch_ids.len()
+    } else if tag == .ExternalThread {
+        w.sync.external_missing_ids.len()
+    } else {
+        w.sync.archive_fetch_ids.len()
+    }
+    let end = if w.sync.fetch_chunk_offset + FETCH_CHUNK_SIZE < total {
+        w.sync.fetch_chunk_offset + FETCH_CHUNK_SIZE
+    } else {
+        total
+    }
+    w.sync.fetch_chunk_cursor = w.sync.fetch_chunk_offset
+    w.sync.fetch_chunk_end = end
+    w.sync.chunk_threads = []
+    w.sync.chunk_deleted = []
+    w.sync.chunk_known = []
+    pump_fetch_workers(mut w, tag, mut out)
+}
+
+priv fn pump_fetch_workers(mut w: WorkerHandle, tag: HttpTag, mut out: Vec<SyncEffect>) {
+    let tok = w.sync.access_token.clone()
+    while w.sync.inflight.len() < FETCH_CONCURRENCY && w.sync.fetch_chunk_cursor < w.sync.fetch_chunk_end {
+        let idx = w.sync.fetch_chunk_cursor
+        w.sync.fetch_chunk_cursor += 1
+        let tid = if tag == .InboxThread {
+            w.sync.to_fetch_ids[idx].clone()
+        } else if tag == .ExternalThread {
+            w.sync.external_missing_ids[idx].clone()
+        } else {
+            w.sync.archive_fetch_ids[idx].clone()
+        }
+        let req = sift.gmail_get_thread_request(tid)
+        emit_http(mut w.sync, tag, tid, move req, tok, 0u8, mut out)
+    }
+}
+
+priv fn begin_external_missing_or_next(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if !w.sync.external_missing_ids.is_empty() {
+        w.sync.phase = .FetchExternalMissing
+        w.sync.fetch_chunk_offset = 0
+        start_next_fetch_chunk(mut w, .ExternalThread, mut out)
+    } else {
+        begin_archive_or_finish(mut w, now_ms, mut out)
+    }
+}
+
+priv fn begin_archive_or_finish(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if w.sync.active_full_archive {
+        w.sync.phase = .FetchArchiveList
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_list_threads_request("-in:inbox", 40, "")
+        emit_http(mut w.sync, .ArchiveList, "", move req, tok, 0u8, mut out)
+    } else {
+        finish_cycle(mut w, true, false, "", now_ms, mut out)
+    }
+}
+
+priv fn handle_http_response(mut w: WorkerHandle, ev: SyncInput, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(req_info) = take_inflight(mut w.sync, ev.req_id) else { return }
+
+    // Standalone profile verification (used by GIS OAuth login/reconnect).
+    if req_info.tag == .Profile {
+        if ev.status >= 200 && ev.status < 300 {
+            let email = sift.parse_gmail_profile_email(ev.body)
+            out.push(SyncEffect {
+                kind: "emit_profile_result"
+                req_id: ev.req_id
+                ok: true
+                status: ev.status
+                email: move email
+            })
+        } else {
+            let detail = sift.parse_gmail_error_detail(ev.body)
+            let msg = if detail.is_empty() {
+                "Gmail profile fetch failed (${ev.status})."
+            } else {
+                "Gmail profile fetch failed (${ev.status}). $detail"
+            }
+            out.push(SyncEffect {
+                kind: "emit_profile_result"
+                req_id: ev.req_id
+                ok: false
+                status: ev.status
+                error_msg: move msg
+            })
+        }
+        return
+    }
+
+    // Ignore stale responses if cycle already ended.
+    if w.sync.phase == .Idle { return }
+
+    // Auth failure (401 / 403): immediately transition to needs_auth with ZERO background OAuth popups.
+    if ev.status == 401 || ev.status == 403 {
+        let detail = sift.parse_gmail_error_detail(ev.body)
+        let msg = if detail.is_empty() { "Gmail authorization expired (${ev.status})." } else { detail }
+        finish_cycle(mut w, false, true, msg, ev.now_ms, mut out)
+        return
+    }
+
+    match req_info.tag {
+        .BootstrapList => {
+            if ev.status < 200 || ev.status >= 300 {
+                finish_cycle(mut w, false, false, "Gmail inbox list failed (${ev.status}).", ev.now_ms, mut out)
+                return
+            }
+            let parsed = sift.parse_gmail_thread_list(ev.body)
+            for r in parsed.refs { w.sync.inbox_refs.push(r.clone()) }
+            w.sync.page_count += 1
+            if !parsed.next_page_token.is_empty() && w.sync.page_count < MAX_INBOX_PAGES {
+                let tok = w.sync.access_token.clone()
+                let req = sift.gmail_list_threads_request("in:inbox", INBOX_PAGE_SIZE, parsed.next_page_token)
+                emit_http(mut w.sync, .BootstrapList, "", move req, tok, 0u8, mut out)
+            } else {
+                w.sync.inbox_truncated = !parsed.next_page_token.is_empty()
+                w.sync.have_cached_refs = true
+                let boot = worker_bootstrap_impl(w, WorkerBootstrapRequest {
+                    inbox_refs: w.sync.inbox_refs.clone()
+                    now_ms: ev.now_ms
+                })
+                if boot.bootstrapped > 0 { out.push(SyncEffect { kind: "persist_db" }) }
+                begin_push_phase(mut w, ev.now_ms, mut out)
+            }
+        },
+        .PushSend => {
+            if ev.status < 200 || ev.status >= 300 {
+                finish_cycle(mut w, false, false, "Gmail send failed (${ev.status}).", ev.now_ms, mut out)
+                return
+            }
+            let _ = worker_ack_push_impl(w, WorkerAckPushRequest {
+                kind: "send"
+                send_id: req_info.target_id
+            })
+            out.push(SyncEffect { kind: "persist_db" })
+            w.sync.pushed += 1
+            w.sync.send_idx += 1
+            step_push_sends(mut w, ev.now_ms, mut out)
+        },
+        .PushLabel => {
+            if ev.status != 404 && (ev.status < 200 || ev.status >= 300) {
+                finish_cycle(mut w, false, false, "Gmail label update failed (${ev.status}).", ev.now_ms, mut out)
+                return
+            }
+            if w.sync.drift_idx < w.sync.drift_ops.len() {
+                let desired = w.sync.drift_ops[w.sync.drift_idx].desired.clone()
+                let next_base = sift.SyncBaseline {
+                    thread_id: desired.thread_id
+                    remote_in_inbox: desired.remote_in_inbox
+                    remote_unread: desired.remote_unread
+                    remote_starred: desired.remote_starred
+                    remote_history_id: desired.remote_history_id
+                    last_reconciled_ms: ev.now_ms
+                }
+                let _ = worker_ack_push_impl(w, WorkerAckPushRequest {
+                    kind: "label"
+                    baseline: .Some(move next_base)
+                })
+                out.push(SyncEffect { kind: "persist_db" })
+            }
+            w.sync.pushed += 1
+            w.sync.drift_idx += 1
+            step_push_labels(mut w, ev.now_ms, mut out)
+        },
+        .PullList => {
+            if ev.status < 200 || ev.status >= 300 {
+                finish_cycle(mut w, false, false, "Gmail inbox list failed (${ev.status}).", ev.now_ms, mut out)
+                return
+            }
+            let parsed = sift.parse_gmail_thread_list(ev.body)
+            for r in parsed.refs { w.sync.inbox_refs.push(r.clone()) }
+            w.sync.page_count += 1
+            if !parsed.next_page_token.is_empty() && w.sync.page_count < MAX_INBOX_PAGES {
+                let tok = w.sync.access_token.clone()
+                let req = sift.gmail_list_threads_request("in:inbox", INBOX_PAGE_SIZE, parsed.next_page_token)
+                emit_http(mut w.sync, .PullList, "", move req, tok, 0u8, mut out)
+            } else {
+                w.sync.inbox_truncated = !parsed.next_page_token.is_empty()
+                w.sync.have_cached_refs = true
+                plan_pull_and_fetch(mut w, ev.now_ms, mut out)
+            }
+        },
+        .SentList => {
+            if ev.status >= 200 && ev.status < 300 {
+                let ids = sift.parse_gmail_sent_list(ev.body)
+                let limit = if ids.len() > 40 { 40 } else { ids.len() }
+                w.sync.sent_msg_ids = []
+                for i in 0..limit { w.sync.sent_msg_ids.push(ids[i].clone()) }
+                w.sync.sent_cursor = 0
+                if !w.sync.sent_msg_ids.is_empty() {
+                    w.sync.phase = .FetchSentMeta
+                    let tok = w.sync.access_token.clone()
+                    while w.sync.inflight.len() < 10 && w.sync.sent_cursor < w.sync.sent_msg_ids.len() {
+                        let mid = w.sync.sent_msg_ids[w.sync.sent_cursor].clone()
+                        w.sync.sent_cursor += 1
+                        let req = sift.gmail_get_sent_meta_request(mid)
+                        emit_http(mut w.sync, .SentMeta, mid, move req, tok, 0u8, mut out)
+                    }
+                    return
+                }
+            }
+            begin_inbox_fetch_or_next(mut w, ev.now_ms, mut out)
+        },
+        .SentMeta => {
+            if ev.status >= 200 && ev.status < 300 {
+                let recs = sift.parse_gmail_sent_recipients(ev.body)
+                for em in recs { w.sync.sent_known.push(em.clone()) }
+            }
+            let tok = w.sync.access_token.clone()
+            while w.sync.inflight.len() < 10 && w.sync.sent_cursor < w.sync.sent_msg_ids.len() {
+                let mid = w.sync.sent_msg_ids[w.sync.sent_cursor].clone()
+                w.sync.sent_cursor += 1
+                let req = sift.gmail_get_sent_meta_request(mid)
+                emit_http(mut w.sync, .SentMeta, mid, move req, tok, 0u8, mut out)
+            }
+            if w.sync.inflight.is_empty() {
+                begin_inbox_fetch_or_next(mut w, ev.now_ms, mut out)
+            }
+        },
+        .InboxThread => {
+            handle_thread_fetch_response(mut w, req_info, ev, .InboxThread, mut out)
+        },
+        .ExternalThread => {
+            handle_thread_fetch_response(mut w, req_info, ev, .ExternalThread, mut out)
+        },
+        .ArchiveList => {
+            if ev.status < 200 || ev.status >= 300 {
+                if w.sync.active_is_archive_only {
+                    finish_cycle(mut w, false, false, "Unable to load archived Gmail mail (${ev.status}).", ev.now_ms, mut out)
+                } else {
+                    finish_cycle(mut w, true, false, "", ev.now_ms, mut out)
+                }
+                return
+            }
+            let parsed = sift.parse_gmail_thread_list(ev.body)
+            if w.sync.active_archive_search.is_empty() {
+                w.sync.archive_next_page_token = parsed.next_page_token.clone()
+            }
+            w.sync.archive_fetch_ids = []
+            for r in parsed.refs { w.sync.archive_fetch_ids.push(r.thread_id.clone()) }
+            if !w.sync.archive_fetch_ids.is_empty() {
+                w.sync.phase = .FetchArchiveThreads
+                w.sync.fetch_chunk_offset = 0
+                start_next_fetch_chunk(mut w, .ArchiveThread, mut out)
+            } else {
+                if w.sync.active_archive_search.is_empty() { w.sync.archive_loaded = true }
+                if w.sync.active_is_archive_only {
+                    out.push(SyncEffect {
+                        kind: "emit_archived_state"
+                        loading: false
+                        archived_loaded: w.sync.active_archive_search.is_empty()
+                        archived_next_page_token: w.sync.archive_next_page_token.clone()
+                        toast: if w.sync.active_archive_interactive {
+                            if w.sync.active_archive_search.is_empty() { "All archived mail is already loaded" }
+                            else { "No matching archived emails in Gmail" }
+                        } else { "" }
+                    })
+                } else {
+                    out.push(SyncEffect {
+                        kind: "emit_pull_applied"
+                        changed: false
+                        new_inbox_count: 0
+                        silent: w.sync.active_silent
+                        is_progress_chunk: false
+                        loaded: 0
+                        total: 0
+                        archived_next_page_token: w.sync.archive_next_page_token.clone()
+                        archived_loaded: true
+                    })
+                }
+                finish_cycle(mut w, true, false, "", ev.now_ms, mut out)
+            }
+        },
+        .ArchiveThread => {
+            handle_thread_fetch_response(mut w, req_info, ev, .ArchiveThread, mut out)
+        },
+        .Profile => {},
+    }
+}
+
+priv fn handle_thread_fetch_response(mut w: WorkerHandle, req_info: InFlightReq, ev: SyncInput, tag: HttpTag, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if ev.status == 429 && req_info.retries == 0u8 {
+        w.sync.pending_429_ids.push(req_info.target_id.clone())
+        w.sync.pending_429_tag = tag
+        out.push(SyncEffect { kind: "set_timer", timer_id: TIMER_RETRY_429, delay_ms: 350u32 })
+        return
+    }
+    if ev.status == 404 {
+        w.sync.chunk_deleted.push(req_info.target_id.clone())
+    } else if ev.status >= 200 && ev.status < 300 {
+        let norm_opt = sift.normalize_gmail_thread_json(ev.body, ev.now_ms, w.sync.tz_offset_mins)
+        if norm_opt is .Some(norm) {
+            w.sync.chunk_threads.push(move norm.thread)
+            for ks in norm.known_senders { w.sync.chunk_known.push(ks.clone()) }
+        }
+    } else if ev.status == 0 {
+        finish_cycle(mut w, false, false, "Network error fetching Gmail threads.", ev.now_ms, mut out)
+        return
+    }
+
+    pump_fetch_workers(mut w, tag, mut out)
+
+    if !w.sync.inflight.is_empty() || !w.sync.pending_429_ids.is_empty() {
+        return
+    }
+
+    // Current chunk finished — apply directly to Blood `bsqlite` + `AppState`!
+    let known_all: Vec<str> = []
+    if tag == .InboxThread && w.sync.is_first_chunk {
+        for ks in w.sync.sent_known { known_all.push(ks.clone()) }
+    }
+    for ks in move std.mem.take(mut w.sync.chunk_known) { known_all.push(move ks) }
+    let chunk_threads = move std.mem.take(mut w.sync.chunk_threads)
+    let chunk_deleted = move std.mem.take(mut w.sync.chunk_deleted)
+    let chunk_len = chunk_threads.len()
+
+    let apply = worker_apply_pull_impl(mut w, WorkerApplyPullRequest {
+        account_email: w.sync.active_email.clone()
+        known_senders: move known_all
+        fetched_threads: move chunk_threads
+        deleted_ids: move chunk_deleted
+        now_ms: ev.now_ms
+        is_initial_chunk: tag == .InboxThread && w.sync.is_first_chunk
+        silent: if tag == .ExternalThread { true } else { w.sync.active_silent }
+    })
+    if apply.changed || apply.pulled_count > 0 || !w.sync.active_email.is_empty() {
+        out.push(SyncEffect { kind: "persist_db" })
+    }
+    w.sync.pulled += apply.pulled_count
+    w.sync.new_inbox += apply.new_inbox_count
+    if apply.changed { w.sync.any_changed = true }
+
+    if tag == .InboxThread {
+        w.sync.is_first_chunk = false
+        let loaded = w.sync.fetch_chunk_end
+        let total = w.sync.to_fetch_ids.len()
+        if apply.changed || total >= 100 {
+            out.push(SyncEffect {
+                kind: "emit_pull_applied"
+                changed: apply.changed
+                new_inbox_count: apply.new_inbox_count
+                silent: w.sync.active_silent
+                is_progress_chunk: loaded < total
+                loaded: loaded
+                total: total
+                archived_next_page_token: w.sync.archive_next_page_token.clone()
+                archived_loaded: w.sync.archive_loaded
+            })
+        }
+        w.sync.fetch_chunk_offset = w.sync.fetch_chunk_end
+        if w.sync.fetch_chunk_offset < total {
+            start_next_fetch_chunk(mut w, .InboxThread, mut out)
+        } else {
+            begin_external_missing_or_next(mut w, ev.now_ms, mut out)
+        }
+    } else if tag == .ExternalThread {
+        let total = w.sync.external_missing_ids.len()
+        if apply.changed {
+            out.push(SyncEffect {
+                kind: "emit_pull_applied"
+                changed: true
+                new_inbox_count: 0
+                silent: true
+                is_progress_chunk: false
+                loaded: w.sync.fetch_chunk_end
+                total: total
+                archived_next_page_token: w.sync.archive_next_page_token.clone()
+                archived_loaded: w.sync.archive_loaded
+            })
+        }
+        w.sync.fetch_chunk_offset = w.sync.fetch_chunk_end
+        if w.sync.fetch_chunk_offset < total {
+            start_next_fetch_chunk(mut w, .ExternalThread, mut out)
+        } else {
+            begin_archive_or_finish(mut w, ev.now_ms, mut out)
+        }
+    } else {
+        // ArchiveThread
+        let total = w.sync.archive_fetch_ids.len()
+        w.sync.fetch_chunk_offset = w.sync.fetch_chunk_end
+        if w.sync.fetch_chunk_offset < total {
+            start_next_fetch_chunk(mut w, .ArchiveThread, mut out)
+            return
+        }
+        if w.sync.active_archive_search.is_empty() { w.sync.archive_loaded = true }
+        if apply.changed || chunk_len > 0 {
+            out.push(SyncEffect {
+                kind: "emit_pull_applied"
+                changed: apply.changed
+                new_inbox_count: 0
+                silent: if w.sync.active_is_archive_only { !w.sync.active_archive_interactive } else { w.sync.active_silent }
+                is_progress_chunk: false
+                loaded: total
+                total: total
+                archived_next_page_token: w.sync.archive_next_page_token.clone()
+                archived_loaded: w.sync.active_archive_search.is_empty()
+            })
+        }
+        if w.sync.active_is_archive_only {
+            out.push(SyncEffect {
+                kind: "emit_archived_state"
+                loading: false
+                archived_loaded: w.sync.active_archive_search.is_empty()
+                archived_next_page_token: w.sync.archive_next_page_token.clone()
+                toast: ""
+            })
+        }
+        finish_cycle(mut w, true, false, "", ev.now_ms, mut out)
+    }
+}
+
+pub fn worker_sync_event_impl(mut w: WorkerHandle, ev: SyncInput) -> Vec<SyncEffect> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<SyncEffect> = []
+    if ev.tz_offset_mins != 0 || ev.kind == "start" || ev.kind == "set_token" || ev.kind == "sync_now" {
+        w.sync.tz_offset_mins = ev.tz_offset_mins
+    }
+
+    if ev.kind == "start" {
+        w.sync.started = true
+        w.sync.visible = ev.visible
+        schedule_poll_timer(w.sync, w.state.gmail_connected, mut out)
+        schedule_expiry_timer(w.sync, w.state.gmail_connected, ev.now_ms, mut out)
+        let phase_name = if w.state.gmail_connected && !has_live_token(w.sync, ev.now_ms) { "needs_auth" } else { "idle" }
+        emit_status(w, phase_name, ev.now_ms, "", mut out)
+        return move out
+    }
+
+    if ev.kind == "set_token" {
+        w.sync.access_token = ev.access_token.clone()
+        if !ev.email.is_empty() { w.sync.session_email = ev.email.clone() }
+        w.sync.token_expires_at = ev.expires_at
+        w.sync.backoff_step = 0
+        out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_BACKOFF })
+        schedule_poll_timer(w.sync, w.state.gmail_connected || !ev.email.is_empty(), mut out)
+        schedule_expiry_timer(w.sync, w.state.gmail_connected || !ev.email.is_empty(), ev.now_ms, mut out)
+        let phase_name = if w.state.gmail_connected && !has_live_token(w.sync, ev.now_ms) { "needs_auth" } else { "idle" }
+        emit_status(w, phase_name, ev.now_ms, "", mut out)
+        return move out
+    }
+
+    if ev.kind == "verify_profile" {
+        let req = sift.gmail_profile_request()
+        let rid = if ev.req_id != 0u32 { ev.req_id } else { alloc_req_id(mut w.sync) }
+        w.sync.inflight.push(InFlightReq { req_id: rid, tag: .Profile })
+        out.push(SyncEffect {
+            kind: "http_fetch"
+            req_id: rid
+            method: req.method
+            url: req.url
+            auth_token: ev.access_token.clone()
+            body: ""
+        })
+        return move out
+    }
+
+    if ev.kind == "poke" {
+        if !w.state.gmail_connected { return move out }
+        if !has_live_token(w.sync, ev.now_ms) {
+            emit_status(w, "needs_auth", ev.now_ms, "", mut out)
+            return move out
+        }
+        emit_status(w, if w.sync.phase != .Idle { "reconciling" } else { "idle" }, ev.now_ms, "", mut out)
+        out.push(SyncEffect { kind: "set_timer", timer_id: TIMER_POKE, delay_ms: POKE_DEBOUNCE_MS })
+        return move out
+    }
+
+    if ev.kind == "sync_now" {
+        out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_POKE })
+        w.sync.queued_run = true
+        if ev.sync_id != 0u32 { w.sync.queued_sync_ids.push(ev.sync_id) }
+        w.sync.queued_pull = w.sync.queued_pull || ev.pull
+        w.sync.queued_full_archive = w.sync.queued_full_archive || ev.full_archive
+        w.sync.queued_silent = w.sync.queued_silent && ev.silent
+        if !ev.force_account_email.is_empty() { w.sync.queued_email = ev.force_account_email.clone() }
+        if w.sync.phase == .Idle {
+            start_queued_cycle(mut w, ev.now_ms, mut out)
+        }
+        return move out
+    }
+
+    if ev.kind == "load_archived" {
+        if !w.state.gmail_connected || w.sync.phase != .Idle {
+            return move out
+        }
+        if !has_live_token(w.sync, ev.now_ms) {
+            out.push(SyncEffect {
+                kind: "emit_archived_state"
+                loading: false
+                archived_loaded: false
+                archived_next_page_token: w.sync.archive_next_page_token.clone()
+                toast: if ev.interactive { "Tap Reconnect Gmail to load archived mail" } else { "" }
+            })
+            return move out
+        }
+        reset_cycle_buffers(mut w.sync)
+        w.sync.active_is_archive_only = true
+        w.sync.active_archive_interactive = ev.interactive
+        w.sync.active_archive_search = ev.search_query.trim()
+        w.sync.active_email = if !w.state.account_email.is_empty() { w.state.account_email.clone() } else { w.sync.session_email.clone() }
+        w.sync.phase = .FetchArchiveList
+        out.push(SyncEffect {
+            kind: "emit_archived_state"
+            loading: true
+            archived_loaded: false
+            archived_next_page_token: w.sync.archive_next_page_token.clone()
+            toast: ""
+        })
+        let q = if w.sync.active_archive_search.is_empty() { "-in:inbox" } else { "-in:inbox ${w.sync.active_archive_search}" }
+        let pt = if w.sync.active_archive_search.is_empty() { w.sync.archive_next_page_token.clone() } else { "" }
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_list_threads_request(q, 40, pt)
+        emit_http(mut w.sync, .ArchiveList, "", move req, tok, 0u8, mut out)
+        return move out
+    }
+
+    if ev.kind == "visibility" {
+        w.sync.visible = ev.visible
+        schedule_poll_timer(w.sync, w.state.gmail_connected, mut out)
+        if ev.visible && w.state.gmail_connected {
+            if has_live_token(w.sync, ev.now_ms) {
+                w.sync.queued_run = true
+                w.sync.queued_pull = true
+                if w.sync.phase == .Idle { start_queued_cycle(mut w, ev.now_ms, mut out) }
+            } else {
+                emit_status(w, "needs_auth", ev.now_ms, "", mut out)
+            }
+        }
+        return move out
+    }
+
+    if ev.kind == "online" {
+        w.sync.backoff_step = 0
+        out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_BACKOFF })
+        if w.state.gmail_connected {
+            if has_live_token(w.sync, ev.now_ms) {
+                w.sync.queued_run = true
+                w.sync.queued_pull = true
+                if w.sync.phase == .Idle { start_queued_cycle(mut w, ev.now_ms, mut out) }
+            } else {
+                emit_status(w, "needs_auth", ev.now_ms, "", mut out)
+            }
+        }
+        return move out
+    }
+
+    if ev.kind == "timer" {
+        if ev.timer_id == TIMER_POLL {
+            schedule_poll_timer(w.sync, w.state.gmail_connected, mut out)
+            if w.sync.visible && w.state.gmail_connected {
+                if has_live_token(w.sync, ev.now_ms) {
+                    w.sync.queued_run = true
+                    w.sync.queued_pull = true
+                    if w.sync.phase == .Idle { start_queued_cycle(mut w, ev.now_ms, mut out) }
+                } else {
+                    emit_status(w, "needs_auth", ev.now_ms, "", mut out)
+                }
+            }
+        } else if ev.timer_id == TIMER_POKE {
+            if w.state.gmail_connected && has_live_token(w.sync, ev.now_ms) {
+                w.sync.queued_run = true
+                if w.sync.phase == .Idle { start_queued_cycle(mut w, ev.now_ms, mut out) }
+            }
+        } else if ev.timer_id == TIMER_BACKOFF {
+            if w.state.gmail_connected && has_live_token(w.sync, ev.now_ms) {
+                w.sync.queued_run = true
+                w.sync.queued_pull = true
+                if w.sync.phase == .Idle { start_queued_cycle(mut w, ev.now_ms, mut out) }
+            }
+        } else if ev.timer_id == TIMER_EXPIRY {
+            emit_status(w, "needs_auth", ev.now_ms, "", mut out)
+        } else if ev.timer_id == TIMER_RETRY_429 && w.sync.phase != .Idle {
+            let retries = move std.mem.take(mut w.sync.pending_429_ids)
+            let tag = w.sync.pending_429_tag
+            let tok = w.sync.access_token.clone()
+            for tid in retries {
+                let req = sift.gmail_get_thread_request(tid)
+                emit_http(mut w.sync, tag, tid, move req, tok, 1u8, mut out)
+            }
+        }
+        return move out
+    }
+
+    if ev.kind == "http_res" {
+        handle_http_response(mut w, ev, mut out)
+        return move out
+    }
+
+    move out
+}

@@ -14,14 +14,13 @@
  * - `modal`: `<dialog>.showModal()` + top-layer exit animation fallback
  */
 
-import { GmailReconciler } from './gmail-reconciler.js?v=19';
 import {
   authorizeGmail,
-  fetchArchivedGmailThreads,
+  clearAccessToken,
   getSavedClientId,
   getSavedSession,
   hasLiveGmailSession,
-} from './gmail-adapter.js?v=19';
+} from './gmail-auth.js?v=20';
 
 const LEGACY_STATE_KEY = 'sift_blood_state_v5';
 const LEGACY_SYNC_KEY = 'sift_gmail_sync_state_v1';
@@ -42,10 +41,7 @@ let worker = null;
 let workerNextId = 1;
 const workerPending = new Map();
 let workerReadyPromise = null;
-let reconciler = null;
 let currentMeta = { gmail_connected: false, account_email: '' };
-let archivedNextPageToken = '';
-let archivedLoading = false;
 let pendingSwipeSnooze = null;
 let authInFlight = false;
 
@@ -72,14 +68,14 @@ function workerRpc(method, params = {}) {
   });
 }
 
-function makeStoreAdapter() {
-  return {
-    reconcileBootstrap: (inbox_refs, now_ms) => workerRpc('reconcileBootstrap', { inbox_refs, now_ms }),
-    reconcilePlanPush: () => workerRpc('reconcilePlanPush', {}),
-    reconcileAckPush: (ack) => workerRpc('reconcileAckPush', ack),
-    reconcilePlanPull: (inbox_refs, inbox_truncated) => workerRpc('reconcilePlanPull', { inbox_refs, inbox_truncated }),
-    reconcileApplyPull: (req) => workerRpc('reconcileApplyPull', req),
-  };
+function pushTokenToWorker() {
+  const sess = getSavedSession();
+  return workerRpc('syncEvent', {
+    kind: 'set_token',
+    access_token: sess.isExpired ? '' : sess.accessToken,
+    email: sess.email || '',
+    expires_at: sess.isExpired ? 0 : (sess.expiresAt || 0),
+  }).catch(() => {});
 }
 
 function readLegacyLocalStorage() {
@@ -151,26 +147,23 @@ async function handleGmailAuthorize(clientId, source) {
   const sess = getSavedSession();
   try {
     if (currentMeta.gmail_connected && hasLiveGmailSession() && sess.email) {
-      reconciler?.markAuthenticated();
-      const res = await reconciler.reconcileNow({ pull: true, fullArchive: true, silent: false });
+      await pushTokenToWorker();
+      const res = await workerRpc('syncNow', { pull: true, full_archive: true, silent: false });
       pushToBlood('gmail_result', { ok: true, source, email: sess.email, error_msg: '' });
-      if (res?.pushed > 0) {
-        pushToBlood('toast', `Synced ${res.pushed} change${res.pushed === 1 ? '' : 's'} to Gmail`);
-      } else {
-        pushToBlood('toast', 'Gmail is up to date');
-      }
+      pushToBlood('toast', res?.pushed > 0 ? `Synced ${res.pushed} change${res.pushed === 1 ? '' : 's'} to Gmail` : 'Gmail is up to date');
       return;
     }
     const auth = await authorizeGmail(cid, {
       loginHint: currentMeta.account_email || sess.email,
       prompt: currentMeta.gmail_connected ? '' : 'consent',
+      verifyProfile: (tok) => workerRpc('verifyProfile', { access_token: tok }),
     });
-    reconciler?.markAuthenticated();
-    const res = await reconciler.reconcileNow({
+    await pushTokenToWorker();
+    const res = await workerRpc('syncNow', {
       pull: true,
-      fullArchive: true,
+      full_archive: true,
       silent: false,
-      forceAccountEmail: auth.email,
+      force_account_email: auth.email,
     });
     pushToBlood('gmail_result', { ok: true, source, email: auth.email, error_msg: '' });
     if (res?.pushed > 0) {
@@ -191,8 +184,8 @@ async function handleSyncPillClick() {
   try {
     const sess = getSavedSession();
     if (hasLiveGmailSession() && sess.email) {
-      reconciler?.markAuthenticated();
-      const res = await reconciler.reconcileNow({ pull: true, silent: false });
+      await pushTokenToWorker();
+      const res = await workerRpc('syncNow', { pull: true, silent: false });
       pushToBlood('gmail_result', { ok: true, source: 'pill', email: sess.email, error_msg: '' });
       pushToBlood('toast', res?.pushed > 0 ? `Synced ${res.pushed} change${res.pushed === 1 ? '' : 's'} to Gmail` : 'Gmail is up to date');
       return;
@@ -200,12 +193,13 @@ async function handleSyncPillClick() {
     const auth = await authorizeGmail(getSavedClientId(), {
       loginHint: currentMeta.account_email || sess.email,
       prompt: '',
+      verifyProfile: (tok) => workerRpc('verifyProfile', { access_token: tok }),
     });
-    reconciler?.markAuthenticated();
-    const res = await reconciler.reconcileNow({
+    await pushTokenToWorker();
+    const res = await workerRpc('syncNow', {
       pull: true,
       silent: false,
-      forceAccountEmail: auth.email,
+      force_account_email: auth.email,
     });
     pushToBlood('gmail_result', { ok: true, source: 'pill', email: auth.email, error_msg: '' });
     pushToBlood('toast', res?.pushed > 0 ? `Synced ${res.pushed} change${res.pushed === 1 ? '' : 's'} to Gmail` : 'Reconnected to Gmail');
@@ -218,77 +212,30 @@ async function handleSyncPillClick() {
 }
 
 async function handleLoadArchived({ interactive = true, searchQuery = '' } = {}) {
-  if (archivedLoading) return;
-  archivedLoading = true;
-  pushToBlood('archived_state', { loading: true, loaded: false, next_page_token: archivedNextPageToken, toast: '' });
-  try {
-    let sess = getSavedSession();
-    let token = hasLiveGmailSession() ? sess.accessToken : '';
-    let email = sess.email || currentMeta.account_email || '';
-    const fetchPage = (tok) => fetchArchivedGmailThreads(tok, {
-      maxResults: 40,
-      pageToken: searchQuery ? '' : archivedNextPageToken,
-      searchQuery,
-    });
-    let res;
-    if (token) {
-      try { res = await fetchPage(token); } catch { token = ''; }
-    }
-    if (!res) {
-      if (!interactive) return;
-      const auth = await authorizeGmail(getSavedClientId(), { loginHint: email, prompt: '' });
-      token = auth.accessToken;
-      email = auth.email;
-      reconciler?.markAuthenticated();
-      res = await fetchPage(token);
-    }
-    if (!searchQuery) archivedNextPageToken = res.nextPageToken || '';
-    if (res.threads?.length) {
-      const applied = await workerRpc('reconcileApplyPull', {
-        account_email: email,
-        known_senders: res.knownSenders || [],
-        fetched_threads: res.threads,
-        deleted_ids: [],
-        now_ms: Date.now(),
-        is_initial_chunk: false,
-        silent: !interactive,
+  if (!hasLiveGmailSession() && interactive) {
+    try {
+      const sess = getSavedSession();
+      await authorizeGmail(getSavedClientId(), {
+        loginHint: currentMeta.account_email || sess.email,
+        prompt: '',
+        verifyProfile: (tok) => workerRpc('verifyProfile', { access_token: tok }),
       });
-      if (applied?.meta) currentMeta = applied.meta;
-      pushToBlood('pull_applied', {
-        changed: Boolean(applied?.changed),
-        new_inbox_count: 0,
-        silent: !interactive,
-        is_progress_chunk: false,
-        loaded: res.threads.length,
-        total: res.threads.length,
-        archived_next_page_token: archivedNextPageToken,
-        archived_loaded: !searchQuery,
-      });
-    } else if (interactive) {
+      await pushTokenToWorker();
+    } catch (err) {
       pushToBlood('archived_state', {
         loading: false,
-        loaded: !searchQuery,
-        next_page_token: archivedNextPageToken,
-        toast: searchQuery ? 'No matching archived emails in Gmail' : 'All archived mail is already loaded',
+        loaded: false,
+        next_page_token: '',
+        toast: err?.message || 'Unable to load archived Gmail mail',
       });
       return;
     }
-    pushToBlood('archived_state', {
-      loading: false,
-      loaded: !searchQuery,
-      next_page_token: archivedNextPageToken,
-      toast: '',
-    });
-  } catch (err) {
-    pushToBlood('archived_state', {
-      loading: false,
-      loaded: false,
-      next_page_token: archivedNextPageToken,
-      toast: interactive ? (err?.message || 'Unable to load archived Gmail mail') : '',
-    });
-  } finally {
-    archivedLoading = false;
   }
+  await workerRpc('syncEvent', {
+    kind: 'load_archived',
+    interactive,
+    search_query: searchQuery,
+  });
 }
 
 async function handleHostCommand(raw) {
@@ -326,6 +273,7 @@ async function handleHostCommand(raw) {
     if (msg.value === '0') {
       workerRpc('flushPersist').catch(() => {});
     }
+    workerRpc('syncEvent', { kind: 'visibility', visible: msg.value !== '0' }).catch(() => {});
     return;
   }
 
@@ -342,7 +290,6 @@ async function handleHostCommand(raw) {
       gmail_connected: Boolean(res.snapshot?.gmail_connected),
       account_email: res.snapshot?.account_email || '',
     };
-    reconciler?.setPendingCount(res.snapshot?.pending_reconcile_count || 0);
     pushToBlood('snapshot', {
       toast: '',
       can_undo: Boolean(res.snapshot?.can_undo),
@@ -369,10 +316,6 @@ async function handleHostCommand(raw) {
       gmail_connected: Boolean(res.snapshot?.gmail_connected),
       account_email: res.snapshot?.account_email || '',
     };
-    reconciler?.setPendingCount(res.snapshot?.pending_reconcile_count || 0);
-    if (msg.action?.kind === 'reset_demo') {
-      archivedNextPageToken = '';
-    }
     pushToBlood('snapshot', {
       toast: res.toast || '',
       can_undo: Boolean(res.can_undo),
@@ -384,7 +327,7 @@ async function handleHostCommand(raw) {
       snapshot: res.snapshot,
     });
     if (currentMeta.gmail_connected && msg.action?.kind !== 'import_gmail' && msg.action?.kind !== 'reset_demo') {
-      reconciler?.poke();
+      workerRpc('syncEvent', { kind: 'poke' }).catch(() => {});
     }
   } else if (cmd === 'commands') {
     const items = await workerRpc('commands', msg.query || {});
@@ -592,9 +535,18 @@ window.__bw_hooks = {
   'sift-host': {
     mounted(_el, ctx) {
       hostCtx = ctx;
-      worker = new Worker('./mailbox-worker.js?v=19');
+      worker = new Worker('./mailbox-worker.js?v=20');
       worker.addEventListener('message', (event) => {
-        const { id, ok, result, error } = event.data || {};
+        const msg = event.data || {};
+        if (msg.event) {
+          if (msg.event === 'clear_token') {
+            clearAccessToken();
+          } else {
+            pushToBlood(msg.event, msg.data || {});
+          }
+          return;
+        }
+        const { id, ok, result, error } = msg;
         const p = workerPending.get(id);
         if (!p) return;
         workerPending.delete(id);
@@ -618,6 +570,9 @@ window.__bw_hooks = {
         pushToBlood('pwa_state', { installed: true, dismissed: false });
         pushToBlood('toast', 'Sift installed as an app');
       });
+      window.addEventListener('online', () => {
+        workerRpc('syncEvent', { kind: 'online' }).catch(() => {});
+      });
       window.addEventListener('pagehide', () => {
         workerRpc('flushPersist').catch(() => {});
       });
@@ -625,35 +580,11 @@ window.__bw_hooks = {
       workerReadyPromise = (async () => {
         const res = await workerRpc('init', readLegacyLocalStorage());
         currentMeta = res.meta || currentMeta;
-        reconciler = new GmailReconciler({
-          store: makeStoreAdapter(),
-          getMeta: () => currentMeta,
-          onPullApplied: (info) => {
-            if (info.archivedLoaded) archivedNextPageToken = info.archivedNextPageToken || '';
-            pushToBlood('pull_applied', {
-              changed: Boolean(info.changed),
-              new_inbox_count: info.newInboxCount || 0,
-              silent: Boolean(info.silent),
-              is_progress_chunk: Boolean(info.isProgressChunk),
-              loaded: info.loaded || 0,
-              total: info.total || 0,
-              archived_next_page_token: info.archivedNextPageToken || '',
-              archived_loaded: Boolean(info.archivedLoaded),
-            });
-          },
-          onStatusChange: (st) => {
-            pushToBlood('reconcile_status', {
-              phase: st.phase || 'idle',
-              pending_count: st.pendingCount || 0,
-              live_session: Boolean(st.liveSession),
-              archived_next_page_token: st.archivedNextPageToken || archivedNextPageToken,
-              archived_loaded: Boolean(st.archivedLoaded),
-              error_msg: st.lastError?.message || '',
-            });
-          },
+        await pushTokenToWorker();
+        await workerRpc('syncEvent', {
+          kind: 'start',
+          visible: document.visibilityState !== 'hidden',
         });
-        reconciler.setPendingCount(res.pending_reconcile_count || 0);
-        reconciler.start();
 
         let prefs = null;
         try { prefs = res.prefs_json ? JSON.parse(res.prefs_json) : null; } catch {}
@@ -681,7 +612,7 @@ window.__bw_hooks = {
         });
 
         if (currentMeta.gmail_connected && hasLiveGmailSession()) {
-          reconciler.reconcileNow({ pull: true, silent: true }).catch(() => {});
+          workerRpc('syncNow', { pull: true, silent: true }).catch(() => {});
         }
       })();
       workerReadyPromise.catch((err) => {
@@ -695,7 +626,6 @@ window.__bw_hooks = {
       });
     },
     destroyed() {
-      reconciler?.stop();
       worker?.terminate();
       worker = null;
       hostCtx = null;
@@ -914,7 +844,7 @@ window.__bw_hooks = {
 
 // Load blood-dom microkernel only after hooks are registered synchronously.
 try {
-  await import('./vendor/blood-dom.min.js?v=19');
+  await import('./vendor/blood-dom.min.js?v=20');
 } catch (err) {
   console.error('Failed to load blood-dom microkernel:', err);
   window.__siftShowBootError?.(err);

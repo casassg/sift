@@ -221,6 +221,7 @@ pub struct WorkerHandle {
     pub tables_dirty: bool = false
     pub last_db_bytes: u64 = 0
     pub next_send_seq: u64 = 1
+    pub sync: SyncEngine = SyncEngine {}
 }
 
 priv fn to_row_dto(t: sift.Thread) -> ThreadRowDto {
@@ -794,5 +795,16 @@ pub fn sift_worker_pending_count(handle: u64) -> u32 {
         let count = compute_pending_count(w)
         let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
         count.to_u32()
+    }
+}
+
+@export("sift_worker_sync_event")
+pub fn sift_worker_sync_event(handle: u64, ev_json: [u8], mut out: [u8]) -> u32 {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let .Some(w) = std.hot.try_box_take<WorkerHandle>(handle) else { return 0u32 }
+        let ev = std.json.decode_bytes<SyncInput>(ev_json) ?? SyncInput {}
+        let effects = worker_sync_event_impl(mut w, ev)
+        let _ = std.hot.try_box_put<WorkerHandle>(handle, move w)
+        sift.write_out_str(std.json.encode(effects), mut out)
     }
 }
