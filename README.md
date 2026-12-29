@@ -23,8 +23,9 @@ blood test
 blood check
 blood lint
 
-# Compile the release WebAssembly engine
-blood build sift --release --target wasm32-unknown-unknown --emit cdylib -o ../web/sift_engine.wasm
+# Compile the Blood worker (bsqlite) and UI (blood-web) WebAssembly modules
+blood build sift_worker --opt z --target wasm32-unknown-unknown --emit cdylib -o ../web/sift_worker.wasm
+blood build sift_ui.root --opt z --target wasm32-unknown-unknown --emit cdylib -o ../web/sift_ui.wasm
 
 # Preview locally
 cd ..
@@ -56,7 +57,7 @@ Sift's 8-second launch film is authored in Blood using [Bloodshot](https://githu
 
 ## GitHub Pages Deployment
 
-Pushing to `main` triggers [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml), which installs Blood `v0.0.25` + `lld`, runs `blood test` (including all formal verification proofs), compiles `web/sift_engine.wasm`, and publishes `web/` to GitHub Pages.
+Pushing to `main` triggers [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml), which installs Blood `v0.0.25` + `lld`, runs `blood test` (including all formal verification proofs), compiles `web/sift_worker.wasm` and `web/sift_ui.wasm`, and publishes `web/` to GitHub Pages.
 
 ---
 

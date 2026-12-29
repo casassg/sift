@@ -4,5 +4,6 @@ engine/.blood/
 engine/target/
 .build/
 video/*.mp4
+web/*.wasm
 *.log
 
