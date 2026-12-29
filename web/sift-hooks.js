@@ -14,13 +14,8 @@
  * - `modal`: `<dialog>.showModal()` + top-layer exit animation fallback
  */
 
-import {
-  authorizeGmail,
-  clearAccessToken,
-  getSavedClientId,
-  getSavedSession,
-  hasLiveGmailSession,
-} from './gmail-auth.js?v=20';
+import { SIFT_CONFIG } from './config.js?v=21';
+import { authorizeGmail } from './gmail-auth.js?v=21';
 
 const LEGACY_STATE_KEY = 'sift_blood_state_v5';
 const LEGACY_SYNC_KEY = 'sift_gmail_sync_state_v1';
@@ -42,6 +37,8 @@ let workerNextId = 1;
 const workerPending = new Map();
 let workerReadyPromise = null;
 let currentMeta = { gmail_connected: false, account_email: '' };
+let bloodLiveSession = false;
+let bloodClientId = SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '';
 let pendingSwipeSnooze = null;
 let authInFlight = false;
 
@@ -68,16 +65,6 @@ function workerRpc(method, params = {}) {
   });
 }
 
-function pushTokenToWorker() {
-  const sess = getSavedSession();
-  return workerRpc('syncEvent', {
-    kind: 'set_token',
-    access_token: sess.isExpired ? '' : sess.accessToken,
-    email: sess.email || '',
-    expires_at: sess.isExpired ? 0 : (sess.expiresAt || 0),
-  }).catch(() => {});
-}
-
 function readLegacyLocalStorage() {
   try {
     const legacyStateJson = localStorage.getItem(LEGACY_STATE_KEY) || '';
@@ -91,13 +78,37 @@ function readLegacyLocalStorage() {
       last_reconciled_ms: Number(v?.last_reconciled_ms || 0),
     }));
     const sends = JSON.parse(localStorage.getItem(LEGACY_SENDS_KEY) || '[]');
+    const legTok = localStorage.getItem('sift_gmail_access_token') || '';
+    const legEmail = localStorage.getItem('sift_gmail_account_email') || '';
+    const legExp = Number(localStorage.getItem('sift_gmail_token_expires_at') || 0);
+    const legCid = localStorage.getItem('sift_gmail_client_id') || '';
+    const legacyOAuth = (legTok || legEmail || legCid)
+      ? { access_token: legTok, refresh_token: '', email: legEmail, expires_at: legExp, client_id: legCid }
+      : null;
+    // Clear legacy JS token keys once handed to Blood bsqlite.
+    if (legacyOAuth) {
+      localStorage.removeItem('sift_gmail_access_token');
+      localStorage.removeItem('sift_gmail_token_expires_at');
+      try {
+        sessionStorage.removeItem('sift_gmail_access_token');
+        sessionStorage.removeItem('sift_gmail_token_expires_at');
+      } catch {}
+    }
     return {
       legacyStateJson,
       legacySyncStates,
       legacyPendingSends: Array.isArray(sends) ? sends : [],
+      legacyOAuth,
+      defaultClientId: SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '',
     };
   } catch {
-    return { legacyStateJson: '', legacySyncStates: [], legacyPendingSends: [] };
+    return {
+      legacyStateJson: '',
+      legacySyncStates: [],
+      legacyPendingSends: [],
+      legacyOAuth: null,
+      defaultClientId: SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '',
+    };
   }
 }
 
@@ -140,25 +151,35 @@ function toggleTheme() {
   pushToBlood('theme_changed', next);
 }
 
+async function storeTokenInBlood(auth, clientId) {
+  bloodLiveSession = true;
+  if (clientId) bloodClientId = clientId;
+  await workerRpc('syncEvent', {
+    kind: 'set_token',
+    access_token: auth.accessToken,
+    email: auth.email || '',
+    expires_at: auth.expiresAt || 0,
+    client_id: clientId || bloodClientId,
+  });
+}
+
 async function handleGmailAuthorize(clientId, source) {
   if (authInFlight) return;
   authInFlight = true;
-  const cid = (clientId || '').trim() || getSavedClientId();
-  const sess = getSavedSession();
+  const cid = (clientId || '').trim() || bloodClientId || SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '';
   try {
-    if (currentMeta.gmail_connected && hasLiveGmailSession() && sess.email) {
-      await pushTokenToWorker();
+    if (currentMeta.gmail_connected && bloodLiveSession && currentMeta.account_email) {
       const res = await workerRpc('syncNow', { pull: true, full_archive: true, silent: false });
-      pushToBlood('gmail_result', { ok: true, source, email: sess.email, error_msg: '' });
+      pushToBlood('gmail_result', { ok: true, source, email: currentMeta.account_email, error_msg: '' });
       pushToBlood('toast', res?.pushed > 0 ? `Synced ${res.pushed} change${res.pushed === 1 ? '' : 's'} to Gmail` : 'Gmail is up to date');
       return;
     }
     const auth = await authorizeGmail(cid, {
-      loginHint: currentMeta.account_email || sess.email,
+      loginHint: currentMeta.account_email || '',
       prompt: currentMeta.gmail_connected ? '' : 'consent',
       verifyProfile: (tok) => workerRpc('verifyProfile', { access_token: tok }),
     });
-    await pushTokenToWorker();
+    await storeTokenInBlood(auth, cid);
     const res = await workerRpc('syncNow', {
       pull: true,
       full_archive: true,
@@ -182,20 +203,19 @@ async function handleSyncPillClick() {
   if (authInFlight) return;
   authInFlight = true;
   try {
-    const sess = getSavedSession();
-    if (hasLiveGmailSession() && sess.email) {
-      await pushTokenToWorker();
+    if (bloodLiveSession && currentMeta.account_email) {
       const res = await workerRpc('syncNow', { pull: true, silent: false });
-      pushToBlood('gmail_result', { ok: true, source: 'pill', email: sess.email, error_msg: '' });
+      pushToBlood('gmail_result', { ok: true, source: 'pill', email: currentMeta.account_email, error_msg: '' });
       pushToBlood('toast', res?.pushed > 0 ? `Synced ${res.pushed} change${res.pushed === 1 ? '' : 's'} to Gmail` : 'Gmail is up to date');
       return;
     }
-    const auth = await authorizeGmail(getSavedClientId(), {
-      loginHint: currentMeta.account_email || sess.email,
+    const cid = bloodClientId || SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '';
+    const auth = await authorizeGmail(cid, {
+      loginHint: currentMeta.account_email || '',
       prompt: '',
       verifyProfile: (tok) => workerRpc('verifyProfile', { access_token: tok }),
     });
-    await pushTokenToWorker();
+    await storeTokenInBlood(auth, cid);
     const res = await workerRpc('syncNow', {
       pull: true,
       silent: false,
@@ -212,15 +232,15 @@ async function handleSyncPillClick() {
 }
 
 async function handleLoadArchived({ interactive = true, searchQuery = '' } = {}) {
-  if (!hasLiveGmailSession() && interactive) {
+  if (!bloodLiveSession && interactive) {
     try {
-      const sess = getSavedSession();
-      await authorizeGmail(getSavedClientId(), {
-        loginHint: currentMeta.account_email || sess.email,
+      const cid = bloodClientId || SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '';
+      const auth = await authorizeGmail(cid, {
+        loginHint: currentMeta.account_email || '',
         prompt: '',
         verifyProfile: (tok) => workerRpc('verifyProfile', { access_token: tok }),
       });
-      await pushTokenToWorker();
+      await storeTokenInBlood(auth, cid);
     } catch (err) {
       pushToBlood('archived_state', {
         loading: false,
@@ -535,13 +555,16 @@ window.__bw_hooks = {
   'sift-host': {
     mounted(_el, ctx) {
       hostCtx = ctx;
-      worker = new Worker('./mailbox-worker.js?v=20');
+      worker = new Worker('./mailbox-worker.js?v=21');
       worker.addEventListener('message', (event) => {
         const msg = event.data || {};
         if (msg.event) {
           if (msg.event === 'clear_token') {
-            clearAccessToken();
+            bloodLiveSession = false;
           } else {
+            if (msg.event === 'reconcile_status' && typeof msg.data?.live_session === 'boolean') {
+              bloodLiveSession = msg.data.live_session;
+            }
             pushToBlood(msg.event, msg.data || {});
           }
           return;
@@ -580,7 +603,8 @@ window.__bw_hooks = {
       workerReadyPromise = (async () => {
         const res = await workerRpc('init', readLegacyLocalStorage());
         currentMeta = res.meta || currentMeta;
-        await pushTokenToWorker();
+        bloodLiveSession = Boolean(res.live_session);
+        if (res.client_id) bloodClientId = res.client_id;
         await workerRpc('syncEvent', {
           kind: 'start',
           visible: document.visibilityState !== 'hidden',
@@ -601,8 +625,8 @@ window.__bw_hooks = {
           prefs,
           stats: res.stats,
           pending_count: res.pending_reconcile_count || 0,
-          live_session: hasLiveGmailSession(),
-          client_id: getSavedClientId(),
+          live_session: bloodLiveSession,
+          client_id: bloodClientId,
           origin_url: window.location.origin,
           is_mobile: window.matchMedia('(max-width: 900px)').matches,
           pwa_installed: isInstalledPwa(),
@@ -611,7 +635,7 @@ window.__bw_hooks = {
           onboarded,
         });
 
-        if (currentMeta.gmail_connected && hasLiveGmailSession()) {
+        if (currentMeta.gmail_connected && bloodLiveSession) {
           workerRpc('syncNow', { pull: true, silent: true }).catch(() => {});
         }
       })();
@@ -844,7 +868,7 @@ window.__bw_hooks = {
 
 // Load blood-dom microkernel only after hooks are registered synchronously.
 try {
-  await import('./vendor/blood-dom.min.js?v=20');
+  await import('./vendor/blood-dom.min.js?v=21');
 } catch (err) {
   console.error('Failed to load blood-dom microkernel:', err);
   window.__siftShowBootError?.(err);

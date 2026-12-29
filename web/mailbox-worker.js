@@ -63,7 +63,7 @@ async function writeIdbBytes(bytes) {
   });
 }
 
-async function loadWasm(url = './sift_worker.wasm?v=20') {
+async function loadWasm(url = './sift_worker.wasm?v=21') {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
   const loaded = WebAssembly.instantiateStreaming && res.headers.get('content-type')?.includes('application/wasm')
@@ -262,7 +262,7 @@ async function handleMethod(method, params = {}) {
   switch (method) {
     case 'init': {
       const [, savedDb] = await Promise.all([
-        loadWasm('./sift_worker.wasm?v=20'),
+        loadWasm('./sift_worker.wasm?v=21'),
         readIdbBytes().catch(() => new Uint8Array(0)),
       ]);
       const initPayload = JSON.stringify({
@@ -270,6 +270,8 @@ async function handleMethod(method, params = {}) {
         legacy_state_json: params.legacyStateJson || '',
         legacy_sync_states: params.legacySyncStates || [],
         legacy_pending_sends: params.legacyPendingSends || [],
+        legacy_oauth: params.legacyOAuth || null,
+        default_client_id: params.defaultClientId || '',
       });
       const dbBuf = writeBytes(savedDb);
       const initBuf = writeStr(initPayload);
@@ -287,6 +289,8 @@ async function handleMethod(method, params = {}) {
           prefs_json: parsed.prefs_json || '',
           stats: parsed.stats,
           pending_reconcile_count: parsed.pending_reconcile_count || 0,
+          live_session: Boolean(parsed.live_session),
+          client_id: parsed.client_id || '',
         };
       } finally {
         freeBuf(initBuf);

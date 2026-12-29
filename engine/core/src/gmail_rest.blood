@@ -234,6 +234,31 @@ pub fn parse_gmail_error_detail(body: str) -> str {
     }
 }
 
+pub fn is_gmail_rate_limit_error(status: i64, body: str) -> bool {
+    if status == 429 { return true }
+    if status != 403 { return false }
+    let low = to_ascii_lower(body)
+    low.contains("userratelimitexceeded") ||
+    low.contains("ratelimitexceeded") ||
+    low.contains("dailylimitexceeded") ||
+    low.contains("quotaexceeded") ||
+    low.contains("rate limit") ||
+    low.contains("too many concurrent requests")
+}
+
+pub fn is_gmail_auth_error(status: i64, body: str) -> bool {
+    if status == 401 { return true }
+    if status != 403 { return false }
+    if is_gmail_rate_limit_error(status, body) { return false }
+    let low = to_ascii_lower(body)
+    low.contains("insufficient") ||
+    low.contains("autherror") ||
+    low.contains("invalid_grant") ||
+    low.contains("unauthorized") ||
+    low.contains("permission_denied") ||
+    low.contains("access_token_scope_insufficient")
+}
+
 pub fn parse_gmail_profile_email(body: str) -> str {
     let dec = try std.json.decode<GmailProfileResp>(body)
     match dec {

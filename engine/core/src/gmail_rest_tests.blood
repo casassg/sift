@@ -46,6 +46,12 @@ test "normalize_gmail_thread_json decodes multipart MIME, strips script/style, d
 test "parse_gmail_error_detail extracts Google API 403 message" {
     let err_json = "{\"error\":{\"code\":403,\"message\":\"Request had insufficient authentication scopes.\",\"status\":\"PERMISSION_DENIED\"}}"
     assert parse_gmail_error_detail(err_json) == "Request had insufficient authentication scopes."
+    assert is_gmail_auth_error(403, err_json)
+    assert !is_gmail_rate_limit_error(403, err_json)
+
+    let rl_json = "{\"error\":{\"code\":403,\"message\":\"User-rate limit exceeded.\",\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}"
+    assert is_gmail_rate_limit_error(403, rl_json)
+    assert !is_gmail_auth_error(403, rl_json)
 }
 
 test "parse_gmail_thread_list deduplicates and prefixes gm- ids" {

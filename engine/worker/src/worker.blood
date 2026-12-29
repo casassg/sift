@@ -111,11 +111,22 @@ pub struct WorkerSnapshotPacket {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct OAuthSession {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub email: str = ""
+    pub expires_at: i64 = 0
+    pub client_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
 pub struct WorkerOpenRequest {
     pub now_ms: i64 = 0
     pub legacy_state_json: str = ""
     pub legacy_sync_states: Vec<sift.SyncBaseline> = []
     pub legacy_pending_sends: Vec<sift.PendingSend> = []
+    pub legacy_oauth: Option<OAuthSession> = Option.None
+    pub default_client_id: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -125,6 +136,8 @@ pub struct WorkerOpenResult {
     pub prefs_json: str = ""
     pub stats: WorkerStats
     pub pending_reconcile_count: u64 = 0
+    pub live_session: bool = false
+    pub client_id: str = ""
     pub dirty: bool = false
 }
 
@@ -453,12 +466,44 @@ pub fn worker_open_impl(saved_db: [u8], init_json: [u8]) -> (WorkerHandle, Worke
     }
 
     let prefs_json = db_load_meta(db, "user_prefs") ?? ""
+
+    // Load Blood-owned OAuth session directly from bsqlite (migrating legacy localStorage once).
+    let oauth_opt = db_load_meta(db, "oauth_session")
+    let oauth = match oauth_opt {
+        .Some(raw_oa) => std.json.decode<OAuthSession>(raw_oa) ?? OAuthSession {},
+        .None => match req.legacy_oauth {
+            .Some(leg) => {
+                if !leg.access_token.is_empty() || !leg.email.is_empty() || !leg.client_id.is_empty() {
+                    db_save_meta(db, "oauth_session", std.json.encode(leg))
+                    dirty = true
+                }
+                move leg
+            },
+            .None => OAuthSession {},
+        },
+    }
+    let eff_client_id = if !oauth.client_id.is_empty() {
+        oauth.client_id.clone()
+    } else {
+        req.default_client_id.clone()
+    }
+    let sync_engine = SyncEngine {
+        access_token: oauth.access_token.clone()
+        refresh_token: oauth.refresh_token.clone()
+        session_email: oauth.email.clone()
+        token_expires_at: oauth.expires_at
+        client_id: eff_client_id.clone()
+    }
+    let live_session = !sync_engine.access_token.is_empty() &&
+        (sync_engine.token_expires_at <= 0 || req.now_ms < sync_engine.token_expires_at)
+
     let w = WorkerHandle {
         db: db
         state: move state
         tables_dirty: dirty
         last_db_bytes: saved_db.len()
         next_send_seq: 1
+        sync: move sync_engine
     }
     let meta = worker_meta(w.state)
     let stats = build_stats(w)
@@ -469,6 +514,8 @@ pub fn worker_open_impl(saved_db: [u8], init_json: [u8]) -> (WorkerHandle, Worke
         prefs_json: prefs_json
         stats: stats
         pending_reconcile_count: pending
+        live_session: live_session
+        client_id: eff_client_id
         dirty: dirty
     }
     (move w, move res)

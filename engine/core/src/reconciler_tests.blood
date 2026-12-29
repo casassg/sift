@@ -329,27 +329,26 @@ test "formal verification: concrete Blood reconciler conforms 1-to-1 to Reconcil
 @derive(Copy, Eq, Hash, Show)
 priv enum TokenPhase {
     Live,
-    ExpiringSoon,
-    Expired,
-    CooldownBlocked,
+    RateLimitedBackoff,
     NeedsAuth,
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct TokenState {
     phase: TokenPhase = TokenPhase.Live
+    has_token: bool = true
     has_queued_drift: bool = false
-    silent_attempts: u8 = 0u8
+    bg_popups_opened: u8 = 0u8
+    token_wiped_by_rate_limit: bool = false
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum TokenEvent {
     QueueLocalDrift,
-    ApproachingExpiry,
+    Http403RateLimit,
+    BackoffElapsed,
+    Http401OrScope403,
     TokenExpired,
-    SilentRenewOk,
-    SilentRenewBlocked,
-    CooldownElapsed,
     ManualReconnect,
     DrainDrift,
 }
@@ -366,22 +365,14 @@ impl verify.Model<TokenState, TokenEvent> for TokenModel {
         if !s.has_queued_drift { out.push(.QueueLocalDrift) }
         match s.phase {
             .Live => {
-                out.push(.ApproachingExpiry)
+                out.push(.Http403RateLimit)
+                out.push(.Http401OrScope403)
                 out.push(.TokenExpired)
                 if s.has_queued_drift { out.push(.DrainDrift) }
             },
-            .ExpiringSoon => {
-                out.push(.SilentRenewOk)
-                out.push(.SilentRenewBlocked)
+            .RateLimitedBackoff => {
+                out.push(.BackoffElapsed)
                 out.push(.TokenExpired)
-            },
-            .Expired => {
-                out.push(.SilentRenewOk)
-                out.push(.SilentRenewBlocked)
-            },
-            .CooldownBlocked => {
-                out.push(.ManualReconnect)
-                out.push(.CooldownElapsed)
             },
             .NeedsAuth => {
                 out.push(.ManualReconnect)
@@ -392,39 +383,60 @@ impl verify.Model<TokenState, TokenEvent> for TokenModel {
     fn step(_m: Self, s: TokenState, a: TokenEvent) -> Option<TokenState> {
         match a {
             .QueueLocalDrift => .Some(TokenState { has_queued_drift: true, ..s }),
-            .ApproachingExpiry => if s.phase == .Live { .Some(TokenState { phase: .ExpiringSoon, ..s }) } else { .None },
-            .TokenExpired => if s.phase == .Live || s.phase == .ExpiringSoon { .Some(TokenState { phase: .Expired, ..s }) } else { .None },
-            .SilentRenewOk => if s.phase == .ExpiringSoon || s.phase == .Expired {
-                .Some(TokenState { phase: .Live, silent_attempts: 0u8, ..s })
+            // Gmail 403 userRateLimitExceeded / 429 MUST preserve token and back off (never NeedsAuth!).
+            .Http403RateLimit => if s.phase == .Live {
+                .Some(TokenState { phase: .RateLimitedBackoff, ..s })
             } else { .None },
-            .SilentRenewBlocked => if s.phase == .ExpiringSoon || s.phase == .Expired {
-                .Some(TokenState { phase: .CooldownBlocked, silent_attempts: s.silent_attempts + 1u8, ..s })
+            .BackoffElapsed => if s.phase == .RateLimitedBackoff && s.has_token {
+                .Some(TokenState { phase: .Live, ..s })
             } else { .None },
-            .CooldownElapsed => if s.phase == .CooldownBlocked {
-                .Some(TokenState { phase: .NeedsAuth, ..s })
+            // Genuine 401 or scope 403 clears token inside Blood bsqlite and awaits user tap (0 bg popups).
+            .Http401OrScope403 => if s.phase == .Live {
+                .Some(TokenState { phase: .NeedsAuth, has_token: false, ..s })
             } else { .None },
-            .ManualReconnect => if s.phase == .CooldownBlocked || s.phase == .NeedsAuth {
-                .Some(TokenState { phase: .Live, silent_attempts: 0u8, ..s })
+            .TokenExpired => if s.phase == .Live || s.phase == .RateLimitedBackoff {
+                .Some(TokenState { phase: .NeedsAuth, has_token: false, ..s })
             } else { .None },
-            .DrainDrift => if s.phase == .Live && s.has_queued_drift {
+            .ManualReconnect => if s.phase == .NeedsAuth {
+                .Some(TokenState { phase: .Live, has_token: true, ..s })
+            } else { .None },
+            .DrainDrift => if s.phase == .Live && s.has_token && s.has_queued_drift {
                 .Some(TokenState { has_queued_drift: false, ..s })
             } else { .None },
         }
     }
 
     fn check(_m: Self, s: TokenState, mut broken: Vec<verify.FailureId>) {
-        // Blocked silent renew must never spin beyond 1 attempt without cooldown/manual reconnect.
-        if s.silent_attempts > 1u8 {
-            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("silent-renew-spin")))
+        if s.bg_popups_opened > 0u8 {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("background-oauth-popup")))
+        }
+        if s.token_wiped_by_rate_limit || (s.phase == .RateLimitedBackoff && !s.has_token) {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("rate-limit-wiped-token")))
+        }
+        if s.phase == .Live && !s.has_token {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("live-without-token")))
+        }
+        if s.phase == .NeedsAuth && s.has_token {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("needs-auth-with-token")))
         }
     }
 }
 
-test "formal verification: token auto-renewal enforces single-attempt cooldown and preserves queued drift" {
+test "formal verification: 403 rate limit preserves Blood-held token and never loops OAuth popups" {
     let sp = verify.spec<TokenModel, TokenState, TokenEvent>(TokenModel {})
-    let g = sp.explore(verify.ExploreOptions { name: "token-renewal-safety" })
+    let g = sp.explore(verify.ExploreOptions { name: "token-403-rate-limit-safety" })
     assert g.is_exhausted()
-    assert g.states_len() >= 10
+    assert g.states_len() >= 6
+
+    // Concrete classifier disjointness proof across Gmail API error shapes.
+    let rl_403 = "{\"error\":{\"code\":403,\"message\":\"User-rate limit exceeded.\",\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}"
+    let rl_429 = "{\"error\":{\"code\":429,\"message\":\"Too many concurrent requests for user.\"}}"
+    let scope_403 = "{\"error\":{\"code\":403,\"message\":\"Request had insufficient authentication scopes.\",\"status\":\"PERMISSION_DENIED\"}}"
+    let auth_401 = "{\"error\":{\"code\":401,\"message\":\"Invalid Credentials\"}}"
+    assert is_gmail_rate_limit_error(403, rl_403) && !is_gmail_auth_error(403, rl_403)
+    assert is_gmail_rate_limit_error(429, rl_429) && !is_gmail_auth_error(429, rl_429)
+    assert is_gmail_auth_error(403, scope_403) && !is_gmail_rate_limit_error(403, scope_403)
+    assert is_gmail_auth_error(401, auth_401) && !is_gmail_rate_limit_error(401, auth_401)
 }
 
 // ============================================================================

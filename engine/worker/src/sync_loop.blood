@@ -16,7 +16,7 @@ pub const POLL_INTERVAL_MS: u32 = 30000u32
 pub const POKE_DEBOUNCE_MS: u32 = 250u32
 pub const MAX_INBOX_PAGES: u64 = 5
 pub const INBOX_PAGE_SIZE: u64 = 500
-pub const FETCH_CONCURRENCY: u64 = 12
+pub const FETCH_CONCURRENCY: u64 = 6
 pub const FETCH_CHUNK_SIZE: u64 = 48
 
 @derive(Copy, Eq, Show)
@@ -67,8 +67,10 @@ pub struct SyncInput {
     pub status: i64 = 0
     pub body: str = ""
     pub access_token: str = ""
+    pub refresh_token: str = ""
     pub email: str = ""
     pub expires_at: i64 = 0
+    pub client_id: str = ""
     pub visible: bool = true
     pub pull: bool = true
     pub full_archive: bool = false
@@ -118,8 +120,10 @@ pub struct SyncEngine {
     pub visible: bool = true
     pub tz_offset_mins: i64 = 0
     pub access_token: str = ""
+    pub refresh_token: str = ""
     pub session_email: str = ""
     pub token_expires_at: i64 = 0
+    pub client_id: str = ""
     pub next_req_id: u32 = 1u32
     pub backoff_step: u64 = 0
 
@@ -306,6 +310,18 @@ priv fn reset_cycle_buffers(mut se: SyncEngine) {
     se.inflight = move keep
 }
 
+priv fn persist_oauth_session(w: WorkerHandle, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    let sess = OAuthSession {
+        access_token: w.sync.access_token.clone()
+        refresh_token: w.sync.refresh_token.clone()
+        email: w.sync.session_email.clone()
+        expires_at: w.sync.token_expires_at
+        client_id: w.sync.client_id.clone()
+    }
+    db_save_meta(w.db, "oauth_session", std.json.encode(sess))
+    out.push(SyncEffect { kind: "persist_db" })
+}
+
 priv fn finish_cycle(mut w: WorkerHandle, ok: bool, auth_req: bool, err_msg: str, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
     let sync_ids = move std.mem.take(mut w.sync.active_sync_ids)
     let pushed = w.sync.pushed
@@ -334,6 +350,7 @@ priv fn finish_cycle(mut w: WorkerHandle, ok: bool, auth_req: bool, err_msg: str
         if auth_req {
             w.sync.access_token = ""
             w.sync.token_expires_at = 0
+            persist_oauth_session(w, mut out)
             out.push(SyncEffect { kind: "emit_clear_token" })
             out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_EXPIRY })
             emit_status(w, "needs_auth", now_ms, err_msg, mut out)
@@ -617,11 +634,16 @@ priv fn handle_http_response(mut w: WorkerHandle, ev: SyncInput, mut out: Vec<Sy
     // Ignore stale responses if cycle already ended.
     if w.sync.phase == .Idle { return }
 
-    // Auth failure (401 / 403): immediately transition to needs_auth with ZERO background OAuth popups.
-    if ev.status == 401 || ev.status == 403 {
+    // Only clear token on genuine auth/scope failures (401 or scope 403).
+    // Never wipe a valid OAuth token on Gmail 403 userRateLimitExceeded / rateLimitExceeded!
+    if sift.is_gmail_auth_error(ev.status, ev.body) {
         let detail = sift.parse_gmail_error_detail(ev.body)
         let msg = if detail.is_empty() { "Gmail authorization expired (${ev.status})." } else { detail }
         finish_cycle(mut w, false, true, msg, ev.now_ms, mut out)
+        return
+    }
+    if sift.is_gmail_rate_limit_error(ev.status, ev.body) && req_info.tag != .InboxThread && req_info.tag != .ExternalThread && req_info.tag != .ArchiveThread {
+        finish_cycle(mut w, false, false, "Gmail rate limit — retrying shortly.", ev.now_ms, mut out)
         return
     }
 
@@ -805,10 +827,10 @@ priv fn handle_http_response(mut w: WorkerHandle, ev: SyncInput, mut out: Vec<Sy
 }
 
 priv fn handle_thread_fetch_response(mut w: WorkerHandle, req_info: InFlightReq, ev: SyncInput, tag: HttpTag, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
-    if ev.status == 429 && req_info.retries == 0u8 {
+    if sift.is_gmail_rate_limit_error(ev.status, ev.body) && req_info.retries == 0u8 {
         w.sync.pending_429_ids.push(req_info.target_id.clone())
         w.sync.pending_429_tag = tag
-        out.push(SyncEffect { kind: "set_timer", timer_id: TIMER_RETRY_429, delay_ms: 350u32 })
+        out.push(SyncEffect { kind: "set_timer", timer_id: TIMER_RETRY_429, delay_ms: 600u32 })
         return
     }
     if ev.status == 404 {
@@ -953,9 +975,12 @@ pub fn worker_sync_event_impl(mut w: WorkerHandle, ev: SyncInput) -> Vec<SyncEff
 
     if ev.kind == "set_token" {
         w.sync.access_token = ev.access_token.clone()
+        if !ev.refresh_token.is_empty() { w.sync.refresh_token = ev.refresh_token.clone() }
         if !ev.email.is_empty() { w.sync.session_email = ev.email.clone() }
+        if !ev.client_id.is_empty() { w.sync.client_id = ev.client_id.clone() }
         w.sync.token_expires_at = ev.expires_at
         w.sync.backoff_step = 0
+        persist_oauth_session(w, mut out)
         out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_BACKOFF })
         schedule_poll_timer(w.sync, w.state.gmail_connected || !ev.email.is_empty(), mut out)
         schedule_expiry_timer(w.sync, w.state.gmail_connected || !ev.email.is_empty(), ev.now_ms, mut out)
