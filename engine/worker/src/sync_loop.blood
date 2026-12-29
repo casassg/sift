@@ -22,6 +22,7 @@ pub const FETCH_CHUNK_SIZE: u64 = 48
 @derive(Copy, Eq, Show)
 pub enum SyncPhase {
     Idle,
+    RefreshingToken,
     BootstrapList,
     PushSends,
     PushLabels,
@@ -37,6 +38,7 @@ pub enum SyncPhase {
 @derive(Copy, Eq, Show)
 pub enum HttpTag {
     Profile,
+    OAuthRefresh,
     BootstrapList,
     PushSend,
     PushLabel,
@@ -71,6 +73,7 @@ pub struct SyncInput {
     pub email: str = ""
     pub expires_at: i64 = 0
     pub client_id: str = ""
+    pub oauth_base_url: str = ""
     pub visible: bool = true
     pub pull: bool = true
     pub full_archive: bool = false
@@ -88,6 +91,7 @@ pub struct SyncEffect {
     pub method: str = ""
     pub url: str = ""
     pub auth_token: str = ""
+    pub credentials: str = ""
     pub body: str = ""
     pub timer_id: u32 = 0u32
     pub delay_ms: u32 = 0u32
@@ -115,6 +119,15 @@ pub struct SyncEffect {
     pub email: str = ""
 }
 
+@derive(std.Json, Eq, Show)
+struct OAuthRefreshReply {
+    pub ok: bool = false
+    pub access_token: str = ""
+    pub email: str = ""
+    pub expires_in: i64 = 3599
+    pub error: str = ""
+}
+
 pub struct SyncEngine {
     pub started: bool = false
     pub visible: bool = true
@@ -124,6 +137,8 @@ pub struct SyncEngine {
     pub session_email: str = ""
     pub token_expires_at: i64 = 0
     pub client_id: str = ""
+    pub oauth_base_url: str = ""
+    pub refreshed_this_cycle: bool = false
     pub next_req_id: u32 = 1u32
     pub backoff_step: u64 = 0
 
@@ -317,9 +332,66 @@ priv fn persist_oauth_session(w: WorkerHandle, mut out: Vec<SyncEffect>) needs {
         email: w.sync.session_email.clone()
         expires_at: w.sync.token_expires_at
         client_id: w.sync.client_id.clone()
+        oauth_base_url: w.sync.oauth_base_url.clone()
     }
     db_save_meta(w.db, "oauth_session", std.json.encode(sess))
     out.push(SyncEffect { kind: "persist_db" })
+}
+
+priv fn oauth_refresh_url(base: str) -> str {
+    if base.ends_with("/") {
+        return "${base}oauth/refresh"
+    }
+    "${base}/oauth/refresh"
+}
+
+priv fn needs_silent_oauth_refresh(se: SyncEngine, now_ms: i64) -> bool {
+    if se.oauth_base_url.is_empty() { return false }
+    if !has_live_token(se, now_ms) { return true }
+    se.token_expires_at > 0 && now_ms + 300000 >= se.token_expires_at
+}
+
+priv fn emit_oauth_refresh(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    w.sync.phase = .RefreshingToken
+    w.sync.refreshed_this_cycle = true
+    let rid = alloc_req_id(mut w.sync)
+    w.sync.inflight.push(InFlightReq {
+        req_id: rid
+        tag: .OAuthRefresh
+        target_id: ""
+        retries: 0u8
+    })
+    emit_status(w, "reconciling", now_ms, "", mut out)
+    out.push(SyncEffect {
+        kind: "http_fetch"
+        req_id: rid
+        method: "POST"
+        url: oauth_refresh_url(w.sync.oauth_base_url)
+        credentials: "include"
+    })
+}
+
+priv fn begin_cycle_after_token(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
+    if w.sync.active_email.is_empty() {
+        w.sync.active_email = if !w.state.account_email.is_empty() {
+            w.state.account_email.clone()
+        } else {
+            w.sync.session_email.clone()
+        }
+    }
+
+    reset_cycle_buffers(mut w.sync)
+    w.sync.is_first_chunk = !w.state.gmail_connected
+    emit_status(w, "reconciling", now_ms, "", mut out)
+
+    if w.state.gmail_connected {
+        w.sync.phase = .BootstrapList
+        let tok = w.sync.access_token.clone()
+        let req = sift.gmail_list_threads_request("in:inbox", INBOX_PAGE_SIZE, "")
+        emit_http(mut w.sync, .BootstrapList, "", move req, tok, 0u8, mut out)
+    } else {
+        begin_push_phase(mut w, now_ms, mut out)
+    }
 }
 
 priv fn finish_cycle(mut w: WorkerHandle, ok: bool, auth_req: bool, err_msg: str, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
@@ -334,6 +406,7 @@ priv fn finish_cycle(mut w: WorkerHandle, ok: bool, auth_req: bool, err_msg: str
 
     w.sync.phase = .Idle
     w.sync.active_is_archive_only = false
+    w.sync.refreshed_this_cycle = false
     reset_cycle_buffers(mut w.sync)
 
     if was_archive_only {
@@ -395,6 +468,7 @@ priv fn start_queued_cycle(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEf
     w.sync.active_silent = w.sync.queued_silent
     w.sync.active_email = w.sync.queued_email.clone()
     w.sync.active_is_archive_only = false
+    w.sync.refreshed_this_cycle = false
 
     w.sync.queued_pull = false
     w.sync.queued_full_archive = false
@@ -402,6 +476,14 @@ priv fn start_queued_cycle(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEf
     w.sync.queued_email = ""
 
     let connected = w.state.gmail_connected || !w.sync.active_email.is_empty()
+    if !connected && w.sync.oauth_base_url.is_empty() {
+        finish_cycle(mut w, true, false, "", now_ms, mut out)
+        return
+    }
+    if needs_silent_oauth_refresh(w.sync, now_ms) {
+        emit_oauth_refresh(mut w, now_ms, mut out)
+        return
+    }
     if !connected {
         finish_cycle(mut w, true, false, "", now_ms, mut out)
         return
@@ -411,26 +493,7 @@ priv fn start_queued_cycle(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEf
         return
     }
 
-    if w.sync.active_email.is_empty() {
-        w.sync.active_email = if !w.state.account_email.is_empty() {
-            w.state.account_email.clone()
-        } else {
-            w.sync.session_email.clone()
-        }
-    }
-
-    reset_cycle_buffers(mut w.sync)
-    w.sync.is_first_chunk = !w.state.gmail_connected
-    emit_status(w, "reconciling", now_ms, "", mut out)
-
-    if w.state.gmail_connected {
-        w.sync.phase = .BootstrapList
-        let tok = w.sync.access_token.clone()
-        let req = sift.gmail_list_threads_request("in:inbox", INBOX_PAGE_SIZE, "")
-        emit_http(mut w.sync, .BootstrapList, "", move req, tok, 0u8, mut out)
-    } else {
-        begin_push_phase(mut w, now_ms, mut out)
-    }
+    begin_cycle_after_token(mut w, now_ms, mut out)
 }
 
 priv fn begin_push_phase(mut w: WorkerHandle, now_ms: i64, mut out: Vec<SyncEffect>) needs { std.sys.Fs, std.sys.Clock } {
@@ -631,12 +694,53 @@ priv fn handle_http_response(mut w: WorkerHandle, ev: SyncInput, mut out: Vec<Sy
         return
     }
 
+    // Handle silent stateless OAuth refresh responses before Gmail error classification.
+    if req_info.tag == .OAuthRefresh {
+        if w.sync.phase != .RefreshingToken { return }
+        if ev.status >= 200 && ev.status < 300 {
+            let reply = try {
+                std.json.decode<OAuthRefreshReply>(ev.body)?
+            } catch {
+                std.json.Bad { .. } => OAuthRefreshReply {}
+            }
+            if reply.ok && !reply.access_token.is_empty() {
+                w.sync.access_token = reply.access_token
+                if !reply.email.is_empty() {
+                    w.sync.session_email = reply.email.clone()
+                    if w.sync.active_email.is_empty() {
+                        w.sync.active_email = reply.email
+                    }
+                }
+                let ttl_s = if reply.expires_in > 60 { reply.expires_in } else { 3599 }
+                w.sync.token_expires_at = ev.now_ms + ttl_s * 1000
+                persist_oauth_session(w, mut out)
+                schedule_expiry_timer(w.sync, w.state.gmail_connected || !w.sync.active_email.is_empty(), ev.now_ms, mut out)
+                begin_cycle_after_token(mut w, ev.now_ms, mut out)
+                return
+            }
+        }
+        if ev.status == 401 || ev.status == 403 {
+            finish_cycle(mut w, false, true, "Gmail session expired — reconnect required.", ev.now_ms, mut out)
+            return
+        }
+        // Transient network / 5xx from OAuth proxy: back off without wiping session
+        finish_cycle(mut w, false, false, "OAuth refresh temporarily unavailable — retrying.", ev.now_ms, mut out)
+        return
+    }
+
     // Ignore stale responses if cycle already ended.
     if w.sync.phase == .Idle { return }
 
     // Only clear token on genuine auth/scope failures (401 or scope 403).
     // Never wipe a valid OAuth token on Gmail 403 userRateLimitExceeded / rateLimitExceeded!
     if sift.is_gmail_auth_error(ev.status, ev.body) {
+        if ev.status == 401 && !w.sync.oauth_base_url.is_empty() && !w.sync.refreshed_this_cycle {
+            w.sync.access_token = ""
+            w.sync.token_expires_at = 0
+            reset_cycle_buffers(mut w.sync)
+            emit_oauth_refresh(mut w, ev.now_ms, mut out)
+            return
+        }
         let detail = sift.parse_gmail_error_detail(ev.body)
         let msg = if detail.is_empty() { "Gmail authorization expired (${ev.status})." } else { detail }
         finish_cycle(mut w, false, true, msg, ev.now_ms, mut out)
@@ -648,6 +752,7 @@ priv fn handle_http_response(mut w: WorkerHandle, ev: SyncInput, mut out: Vec<Sy
     }
 
     match req_info.tag {
+        .OAuthRefresh => {},
         .BootstrapList => {
             if ev.status < 200 || ev.status >= 300 {
                 finish_cycle(mut w, false, false, "Gmail inbox list failed (${ev.status}).", ev.now_ms, mut out)
@@ -973,18 +1078,25 @@ pub fn worker_sync_event_impl(mut w: WorkerHandle, ev: SyncInput) -> Vec<SyncEff
         return move out
     }
 
+    if ev.kind == "set_oauth_base" {
+        w.sync.oauth_base_url = ev.oauth_base_url.clone()
+        persist_oauth_session(w, mut out)
+        return move out
+    }
+
     if ev.kind == "set_token" {
         w.sync.access_token = ev.access_token.clone()
         if !ev.refresh_token.is_empty() { w.sync.refresh_token = ev.refresh_token.clone() }
         if !ev.email.is_empty() { w.sync.session_email = ev.email.clone() }
         if !ev.client_id.is_empty() { w.sync.client_id = ev.client_id.clone() }
+        if !ev.oauth_base_url.is_empty() { w.sync.oauth_base_url = ev.oauth_base_url.clone() }
         w.sync.token_expires_at = ev.expires_at
         w.sync.backoff_step = 0
         persist_oauth_session(w, mut out)
         out.push(SyncEffect { kind: "clear_timer", timer_id: TIMER_BACKOFF })
         schedule_poll_timer(w.sync, w.state.gmail_connected || !ev.email.is_empty(), mut out)
         schedule_expiry_timer(w.sync, w.state.gmail_connected || !ev.email.is_empty(), ev.now_ms, mut out)
-        let phase_name = if w.state.gmail_connected && !has_live_token(w.sync, ev.now_ms) { "needs_auth" } else { "idle" }
+        let phase_name = if w.state.gmail_connected && !has_live_token(w.sync, ev.now_ms) && w.sync.oauth_base_url.is_empty() { "needs_auth" } else { "idle" }
         emit_status(w, phase_name, ev.now_ms, "", mut out)
         return move out
     }

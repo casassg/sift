@@ -63,7 +63,7 @@ async function writeIdbBytes(bytes) {
   });
 }
 
-async function loadWasm(url = './sift_worker.wasm?v=21') {
+async function loadWasm(url = './sift_worker.wasm?v=22') {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
   const loaded = WebAssembly.instantiateStreaming && res.headers.get('content-type')?.includes('application/wasm')
@@ -154,6 +154,7 @@ function runSyncEffect(fx) {
       if (fx.auth_token) headers.Authorization = `Bearer ${fx.auth_token}`;
       if (fx.body) headers['Content-Type'] = 'application/json';
       const opts = { method: fx.method || 'GET', headers };
+      if (fx.credentials) opts.credentials = fx.credentials;
       if (fx.body && opts.method !== 'GET' && opts.method !== 'HEAD') opts.body = fx.body;
       fetch(fx.url, opts)
         .then(async (res) => {
@@ -262,7 +263,7 @@ async function handleMethod(method, params = {}) {
   switch (method) {
     case 'init': {
       const [, savedDb] = await Promise.all([
-        loadWasm('./sift_worker.wasm?v=21'),
+        loadWasm('./sift_worker.wasm?v=22'),
         readIdbBytes().catch(() => new Uint8Array(0)),
       ]);
       const initPayload = JSON.stringify({
@@ -272,6 +273,7 @@ async function handleMethod(method, params = {}) {
         legacy_pending_sends: params.legacyPendingSends || [],
         legacy_oauth: params.legacyOAuth || null,
         default_client_id: params.defaultClientId || '',
+        default_oauth_base_url: params.defaultOAuthBaseUrl || '',
       });
       const dbBuf = writeBytes(savedDb);
       const initBuf = writeStr(initPayload);

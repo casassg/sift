@@ -1,0 +1,498 @@
+namespace sift_oauth
+
+pub const ROUTE_HEALTHZ: u32 = 1u32
+pub const ROUTE_START: u32 = 2u32
+pub const ROUTE_CALLBACK: u32 = 3u32
+pub const ROUTE_REFRESH: u32 = 4u32
+pub const ROUTE_REFRESH_OPT: u32 = 5u32
+pub const ROUTE_LOGOUT: u32 = 6u32
+pub const ROUTE_LOGOUT_OPT: u32 = 7u32
+
+pub const GMAIL_SCOPE: str = "https://www.googleapis.com/auth/gmail.modify"
+pub const DEFAULT_GOOGLE_AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+pub const DEFAULT_GOOGLE_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const DEFAULT_GMAIL_PROFILE_URL: str = "https://gmail.googleapis.com/gmail/v1/users/me/profile"
+
+pub struct OAuthConfig {
+    pub port: u16 = 8787u16
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub public_url: str = "http://localhost:8787"
+    pub app_url: str = "https://gerard.space/sift/"
+    pub allowed_origins: Vec<str> = ["https://gerard.space"]
+    pub secure_cookies: bool = true
+    pub google_auth_url: str = DEFAULT_GOOGLE_AUTH_URL
+    pub google_token_url: str = DEFAULT_GOOGLE_TOKEN_URL
+    pub gmail_profile_url: str = DEFAULT_GMAIL_PROFILE_URL
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub ok: bool = true
+    pub service: str = "sift_oauth"
+    pub stateless: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RefreshResponse {
+    pub ok: bool = true
+    pub access_token: str = ""
+    pub email: str = ""
+    pub expires_in: i64 = 3599
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct SimpleOkResponse {
+    pub ok: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OAuthErrorResponse {
+    pub ok: bool = false
+    pub error: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct GoogleTokenResponse {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_in: i64 = 3600
+    pub scope: str = ""
+    pub token_type: str = ""
+    pub error: str = ""
+    pub error_description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct GmailProfileResponse {
+    pub emailAddress: str = ""
+}
+
+pub fn cors_config_for(cfg: OAuthConfig) -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: cfg.allowed_origins.clone(),
+        allow_methods: "GET, POST, OPTIONS",
+        allow_headers: "Content-Type",
+        allow_credentials: true,
+        max_age_secs: .Some(600u64),
+    }
+}
+
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/healthz", ROUTE_HEALTHZ)?
+    b.add(http.Method.Get, "/oauth/start", ROUTE_START)?
+    b.add(http.Method.Get, "/oauth/callback", ROUTE_CALLBACK)?
+    b.add(http.Method.Post, "/oauth/refresh", ROUTE_REFRESH)?
+    b.add(http.Method.Options, "/oauth/refresh", ROUTE_REFRESH_OPT)?
+    b.add(http.Method.Post, "/oauth/logout", ROUTE_LOGOUT)?
+    b.add(http.Method.Options, "/oauth/logout", ROUTE_LOGOUT_OPT)?
+}
+
+fn redirect_uri_for(cfg: OAuthConfig) -> str {
+    let base = cfg.public_url
+    if base.ends_with("/") {
+        return "${base}oauth/callback"
+    }
+    "${base}/oauth/callback"
+}
+
+fn app_redirect_with_hash(app_url: str, hash_fragment: str) -> str {
+    let hash_pos = try { app_url.find("#")? } catch { std.NotFound { .. } => app_url.len() }
+    let base = app_url[0..hash_pos]
+    "${base}#${hash_fragment}"
+}
+
+fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+fn refresh_same_site(cfg: OAuthConfig) -> str {
+    if cfg.secure_cookies { "None" } else { "Lax" }
+}
+
+fn decode_google_token(body: Vec<u8>) -> GoogleTokenResponse {
+    let txt = try {
+        std.text.from_utf8(body)?
+    } catch {
+        std.Malformed { .. } => return GoogleTokenResponse { error: "invalid_utf8" }
+    }
+    try {
+        std.json.decode<GoogleTokenResponse>(txt)?
+    } catch {
+        std.json.Bad { .. } => GoogleTokenResponse { error: "invalid_json" }
+    }
+}
+
+fn fetch_profile_email(profile_url: str, access_token: str) -> str needs { http.Client } {
+    let prof_opts = http.RequestOptions {
+        bearer: .Some(access_token.clone()),
+    }
+    let prof_res = try {
+        http.Client.get(profile_url, prof_opts)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return ""
+    }
+    if prof_res.status != 200u16 {
+        return ""
+    }
+    let prof_body = try {
+        std.text.from_utf8(prof_res.body)?
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    let prof = try {
+        std.json.decode<GmailProfileResponse>(prof_body)?
+    } catch {
+        std.json.Bad { .. } => return ""
+    }
+    prof.emailAddress
+}
+
+fn handle_start(
+    cfg: OAuthConfig,
+    key: std.crypto.AesGcmKey,
+) -> http.Response needs { std.sys.Random, std.sys.Clock } {
+    let state = try {
+        random_token_b64url(32)?
+    } catch {
+        err => return http.Response.json(500u16, OAuthErrorResponse {
+            ok: false,
+            error: "crypto_error",
+            detail: "failed to generate oauth state: ${err}",
+        })
+    }
+    let verifier = try {
+        random_token_b64url(32)?
+    } catch {
+        err => return http.Response.json(500u16, OAuthErrorResponse {
+            ok: false,
+            error: "crypto_error",
+            detail: "failed to generate pkce verifier: ${err}",
+        })
+    }
+    let challenge = pkce_s256_challenge(verifier)
+    let payload = PkceCookiePayload {
+        state: state.clone(),
+        code_verifier: verifier,
+        issued_at_s: now_unix_secs(),
+    }
+    let sealed = try {
+        seal_cookie(key, AAD_PKCE_STATE, std.json.encode(payload))?
+    } catch {
+        err => return http.Response.json(500u16, OAuthErrorResponse {
+            ok: false,
+            error: "crypto_error",
+            detail: "failed to seal pkce state: ${err}",
+        })
+    }
+
+    let redirect_uri = redirect_uri_for(cfg)
+    let auth_params = encode_form([
+        ("client_id", cfg.client_id.clone()),
+        ("redirect_uri", redirect_uri),
+        ("response_type", "code"),
+        ("scope", GMAIL_SCOPE),
+        ("access_type", "offline"),
+        ("include_granted_scopes", "true"),
+        ("prompt", "consent"),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        ("state", state),
+    ])
+    let location = "${cfg.google_auth_url}?${auth_params}"
+    let set_cookie = format_set_cookie(COOKIE_PKCE, sealed, PKCE_MAX_AGE_SECS, "Lax", cfg.secure_cookies)
+    http.Response.empty(302u16)
+        .with_header("Location", location)
+        .with_header("Cache-Control", "no-store")
+        .with_added_header("Set-Cookie", set_cookie)
+}
+
+fn handle_callback(
+    cfg: OAuthConfig,
+    key: std.crypto.AesGcmKey,
+    req: http.Request,
+) -> http.Response needs { http.Client, std.sys.Random, std.sys.Clock } {
+    let clear_pkce = format_set_cookie(COOKIE_PKCE, "", 0, "Lax", cfg.secure_cookies)
+    let query_str = try {
+        std.text.from_utf8_slice(req.query())?
+    } catch {
+        std.Malformed { .. } => return http.Response.json(400u16, OAuthErrorResponse {
+            ok: false,
+            error: "invalid_query",
+            detail: "malformed utf-8 query string",
+        }).with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    if get_query_param(query_str, "error") is .Some(err) {
+        if !err.is_empty() {
+            let loc = app_redirect_with_hash(cfg.app_url, "oauth_error=${url_encode(err)}")
+            return http.Response.empty(302u16)
+                .with_header("Location", loc)
+                .with_header("Cache-Control", "no-store")
+                .with_added_header("Set-Cookie", clear_pkce)
+        }
+    }
+
+    let code = get_query_param(query_str, "code") ?? ""
+    let state = get_query_param(query_str, "state") ?? ""
+    if code.is_empty() || state.is_empty() {
+        return http.Response.json(400u16, OAuthErrorResponse {
+            ok: false,
+            error: "missing_params",
+            detail: "missing code or state",
+        }).with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    let cookie_hdr = req.header("cookie") ?? ""
+    let pkce_raw = get_cookie(cookie_hdr, COOKIE_PKCE) ?? ""
+    let pkce_json = try {
+        open_cookie(key, AAD_PKCE_STATE, pkce_raw)?
+    } catch {
+        err => return http.Response.json(400u16, OAuthErrorResponse {
+            ok: false,
+            error: "invalid_state_cookie",
+            detail: "invalid oauth state cookie: ${err}",
+        }).with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    let pkce = try {
+        std.json.decode<PkceCookiePayload>(pkce_json)?
+    } catch {
+        std.json.Bad { .. } => return http.Response.json(400u16, OAuthErrorResponse {
+            ok: false,
+            error: "bad_state_payload",
+            detail: "malformed pkce state payload",
+        }).with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    let now_s = now_unix_secs()
+    if !ct_eq_str(pkce.state, state) || now_s - pkce.issued_at_s > PKCE_MAX_AGE_SECS {
+        return http.Response.json(400u16, OAuthErrorResponse {
+            ok: false,
+            error: "state_mismatch",
+            detail: "oauth state mismatch or expired",
+        }).with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    // Exchange authorization code + PKCE verifier + client_secret with Google
+    let form_body = encode_form([
+        ("client_id", cfg.client_id.clone()),
+        ("client_secret", cfg.client_secret.clone()),
+        ("code", code),
+        ("code_verifier", pkce.code_verifier),
+        ("redirect_uri", redirect_uri_for(cfg)),
+        ("grant_type", "authorization_code"),
+    ])
+    let tok_opts = http.RequestOptions {
+        headers: [("Content-Type", "application/x-www-form-urlencoded")],
+    }
+    let tok_res = try {
+        http.Client.post(cfg.google_token_url, http.ClientBody.Text { data: form_body }, tok_opts)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return http.Response.json(502u16, OAuthErrorResponse {
+            ok: false,
+            error: "upstream_token_error",
+            detail: "failed to reach Google token endpoint",
+        }).with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    let tok = decode_google_token(tok_res.body)
+    if tok_res.status != 200u16 || tok.access_token.is_empty() {
+        let err_code = if !tok.error.is_empty() { tok.error } else { "token_exchange_failed" }
+        let loc = app_redirect_with_hash(cfg.app_url, "oauth_error=${url_encode(err_code)}")
+        return http.Response.empty(302u16)
+            .with_header("Location", loc)
+            .with_header("Cache-Control", "no-store")
+            .with_added_header("Set-Cookie", clear_pkce)
+    }
+    if tok.refresh_token.is_empty() {
+        let loc = app_redirect_with_hash(cfg.app_url, "oauth_error=no_refresh_token")
+        return http.Response.empty(302u16)
+            .with_header("Location", loc)
+            .with_header("Cache-Control", "no-store")
+            .with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    let email = fetch_profile_email(cfg.gmail_profile_url, tok.access_token)
+    let rt_payload = RefreshCookiePayload {
+        refresh_token: tok.refresh_token,
+        email: email,
+        issued_at_s: now_s,
+    }
+    let sealed_rt = try {
+        seal_cookie(key, AAD_REFRESH_COOKIE, std.json.encode(rt_payload))?
+    } catch {
+        err => return http.Response.json(500u16, OAuthErrorResponse {
+            ok: false,
+            error: "crypto_error",
+            detail: "failed to seal refresh cookie: ${err}",
+        }).with_added_header("Set-Cookie", clear_pkce)
+    }
+
+    let set_rt = format_set_cookie(COOKIE_REFRESH, sealed_rt, REFRESH_MAX_AGE_SECS, refresh_same_site(cfg), cfg.secure_cookies)
+    let app_ok_url = app_redirect_with_hash(cfg.app_url, "oauth=ok")
+    http.Response.empty(302u16)
+        .with_header("Location", app_ok_url)
+        .with_header("Cache-Control", "no-store")
+        .with_added_header("Set-Cookie", clear_pkce)
+        .with_added_header("Set-Cookie", set_rt)
+}
+
+fn handle_refresh(
+    cfg: OAuthConfig,
+    key: std.crypto.AesGcmKey,
+    req: http.Request,
+) -> http.Response needs { http.Client, std.sys.Random, std.sys.Clock } {
+    let cookie_hdr = req.header("cookie") ?? ""
+    let rt_raw = get_cookie(cookie_hdr, COOKIE_REFRESH) ?? ""
+    let rt_json = try {
+        open_cookie(key, AAD_REFRESH_COOKIE, rt_raw)?
+    } catch {
+        err => return http.Response.json(401u16, OAuthErrorResponse {
+            ok: false,
+            error: "no_session",
+            detail: "missing or invalid refresh session cookie: ${err}",
+        }).with_header("Cache-Control", "no-store")
+    }
+
+    let rt = try {
+        std.json.decode<RefreshCookiePayload>(rt_json)?
+    } catch {
+        std.json.Bad { .. } => return http.Response.json(401u16, OAuthErrorResponse {
+            ok: false,
+            error: "no_session",
+            detail: "malformed refresh session payload",
+        }).with_header("Cache-Control", "no-store")
+    }
+    if rt.refresh_token.is_empty() {
+        return http.Response.json(401u16, OAuthErrorResponse {
+            ok: false,
+            error: "no_session",
+            detail: "empty refresh token",
+        }).with_header("Cache-Control", "no-store")
+    }
+
+    let form_body = encode_form([
+        ("client_id", cfg.client_id.clone()),
+        ("client_secret", cfg.client_secret.clone()),
+        ("refresh_token", rt.refresh_token.clone()),
+        ("grant_type", "refresh_token"),
+    ])
+    let tok_opts = http.RequestOptions {
+        headers: [("Content-Type", "application/x-www-form-urlencoded")],
+    }
+    let tok_res = try {
+        http.Client.post(cfg.google_token_url, http.ClientBody.Text { data: form_body }, tok_opts)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return http.Response.json(502u16, OAuthErrorResponse {
+            ok: false,
+            error: "upstream_unavailable",
+            detail: "failed to reach Google token endpoint",
+        }).with_header("Cache-Control", "no-store")
+    }
+
+    let tok = decode_google_token(tok_res.body)
+    if tok_res.status == 400u16 || tok_res.status == 401u16 {
+        if tok.error == "invalid_grant" || tok.error == "unauthorized_client" {
+            let clear_rt = format_set_cookie(COOKIE_REFRESH, "", 0, refresh_same_site(cfg), cfg.secure_cookies)
+            return http.Response.json(401u16, OAuthErrorResponse {
+                ok: false,
+                error: "revoked",
+                detail: "refresh token revoked or expired; reconnect required",
+            })
+                .with_header("Cache-Control", "no-store")
+                .with_added_header("Set-Cookie", clear_rt)
+        }
+    }
+
+    if tok_res.status != 200u16 || tok.access_token.is_empty() {
+        return http.Response.json(502u16, OAuthErrorResponse {
+            ok: false,
+            error: "refresh_failed",
+            detail: if !tok.error.is_empty() { tok.error } else { "google token refresh failed" },
+        }).with_header("Cache-Control", "no-store")
+    }
+
+    let expires_in = if tok.expires_in > 0 { tok.expires_in } else { 3599 }
+    let resp = http.Response.json(200u16, RefreshResponse {
+        ok: true,
+        access_token: tok.access_token,
+        email: rt.email.clone(),
+        expires_in: expires_in,
+    }).with_header("Cache-Control", "no-store")
+
+    // If Google rotated the refresh_token, re-seal the cookie seamlessly
+    if !tok.refresh_token.is_empty() && !ct_eq_str(tok.refresh_token, rt.refresh_token) {
+        let rotated = RefreshCookiePayload {
+            refresh_token: tok.refresh_token,
+            email: rt.email,
+            issued_at_s: now_unix_secs(),
+        }
+        let maybe_sealed: Option<str> = try {
+            .Some(seal_cookie(key, AAD_REFRESH_COOKIE, std.json.encode(rotated))?)
+        } catch {
+            SealError.KeyInvalid | SealError.CryptoFailed | SealError.BadEncoding | SealError.BadPayload => .None
+        }
+        if maybe_sealed is .Some(sealed_next) {
+            let set_rt = format_set_cookie(COOKIE_REFRESH, sealed_next, REFRESH_MAX_AGE_SECS, refresh_same_site(cfg), cfg.secure_cookies)
+            resp = resp.with_added_header("Set-Cookie", set_rt)
+        }
+    }
+    move resp
+}
+
+fn handle_logout(cfg: OAuthConfig) -> http.Response {
+    let clear_rt = format_set_cookie(COOKIE_REFRESH, "", 0, refresh_same_site(cfg), cfg.secure_cookies)
+    let clear_pkce = format_set_cookie(COOKIE_PKCE, "", 0, "Lax", cfg.secure_cookies)
+    http.Response.json(200u16, SimpleOkResponse { ok: true })
+        .with_header("Cache-Control", "no-store")
+        .with_added_header("Set-Cookie", clear_rt)
+        .with_added_header("Set-Cookie", clear_pkce)
+}
+
+/// Pure request dispatcher for all stateless OAuth endpoints.
+pub fn handle_oauth_request(
+    cfg: OAuthConfig,
+    key: std.crypto.AesGcmKey,
+    req: http.Request,
+) -> http.Response needs { http.Client, std.sys.Random, std.sys.Clock } {
+    let cors = cors_config_for(cfg)
+    if req.method() == http.Method.Options {
+        if req.cors_preflight(cors) is .Some(pre) {
+            return move pre
+        }
+        return http.Response.no_content()
+    }
+
+    let rid = req.route_id()
+    let resp = if rid == ROUTE_HEALTHZ {
+        http.Response.json(200u16, HealthResponse {})
+    } else if rid == ROUTE_START {
+        handle_start(cfg, key)
+    } else if rid == ROUTE_CALLBACK {
+        handle_callback(cfg, key, req)
+    } else if rid == ROUTE_REFRESH {
+        handle_refresh(cfg, key, req)
+    } else if rid == ROUTE_LOGOUT {
+        handle_logout(cfg)
+    } else {
+        http.Response.json(404u16, OAuthErrorResponse {
+            ok: false,
+            error: "not_found",
+            detail: "unknown endpoint",
+        })
+    }
+
+    req.apply_cors(mut resp, cors)
+    move resp
+}
+
+pub layer OAuthApp(move cfg: OAuthConfig, key: std.crypto.AesGcmKey): http.App needs { http.Client, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_oauth_request(cfg, key, req)
+    }
+}

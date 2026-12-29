@@ -1,0 +1,14 @@
+Package {
+    name: "sift_oauth"
+    version: "0.1.0"
+    entry: "sift_oauth.main"
+    caps: [.Net, .Env, .Clock, .Fs, .Stdio, .Process, .Random, .Scheduler]
+    test_caps: [.Net, .Env, .Clock, .Fs, .Stdio, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

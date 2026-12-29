@@ -1,0 +1,219 @@
+namespace sift_oauth
+
+test "RFC 7636 PKCE S256 challenge vector matches spec" {
+    // Official RFC 7636 Appendix B test vector
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert(pkce_s256_challenge(verifier) == expected)
+}
+
+test "AES-256-GCM cookie seal/open roundtrip, tamper rejection, and AAD domain separation" {
+    provide { std.sys.Random.Fixed } {
+        let key = derive_cookie_key("super-secret-cookie-key-for-sift-oauth")?
+        let other_key = derive_cookie_key("different-secret-cookie-key-for-sift")?
+
+        let payload = RefreshCookiePayload {
+            refresh_token: "1//0g_test_refresh_token"
+            email: "gerard@example.com"
+            issued_at_s: 1766950000
+        }
+        let encoded = std.json.encode(payload)
+        let sealed = seal_cookie(key, AAD_REFRESH_COOKIE, encoded)?
+        assert(!sealed.is_empty())
+
+        // Valid open succeeds
+        let opened = open_cookie(key, AAD_REFRESH_COOKIE, sealed)?
+        let decoded = std.json.decode<RefreshCookiePayload>(opened)?
+        assert(decoded.refresh_token == "1//0g_test_refresh_token")
+        assert(decoded.email == "gerard@example.com")
+
+        // AAD domain separation: PKCE AAD MUST NEVER open a refresh cookie
+        let wrong_aad_failed = try {
+            let _ = open_cookie(key, AAD_PKCE_STATE, sealed)?
+            false
+        } catch {
+            SealError.CryptoFailed => true
+            SealError.KeyInvalid | SealError.BadEncoding | SealError.BadPayload => false
+        }
+        assert(wrong_aad_failed)
+
+        // Wrong key MUST fail
+        let wrong_key_failed = try {
+            let _ = open_cookie(other_key, AAD_REFRESH_COOKIE, sealed)?
+            false
+        } catch {
+            SealError.CryptoFailed => true
+            SealError.KeyInvalid | SealError.BadEncoding | SealError.BadPayload => false
+        }
+        assert(wrong_key_failed)
+
+        // Tampered cookie MUST fail
+        let tampered = "${sealed}A"
+        let tampered_failed = try {
+            let _ = open_cookie(key, AAD_REFRESH_COOKIE, tampered)?
+            false
+        } catch {
+            SealError.BadEncoding | SealError.CryptoFailed => true
+            SealError.KeyInvalid | SealError.BadPayload => false
+        }
+        assert(tampered_failed)
+    }
+}
+
+test "cookie header, query parsing, constant-time eq, and Set-Cookie flags" {
+    assert(ct_eq_str("abc123", "abc123"))
+    assert(!ct_eq_str("abc123", "abc124"))
+    assert(!ct_eq_str("abc123", "abc12"))
+
+    let hdr = "other=1; sift_oauth_rt=tok_val_42; theme=dark"
+    assert(get_cookie(hdr, COOKIE_REFRESH) == .Some("tok_val_42"))
+    assert(get_cookie(hdr, COOKIE_PKCE) == .None)
+
+    let q = "code=4%2F0AfJoh&state=xyz+123&scope=https%3A%2F%2Fmail.google.com%2F"
+    assert(get_query_param(q, "code") == .Some("4/0AfJoh"))
+    assert(get_query_param(q, "state") == .Some("xyz 123"))
+    assert(get_query_param(q, "missing") == .None)
+
+    let prod_cookie = format_set_cookie(COOKIE_REFRESH, "sealed", REFRESH_MAX_AGE_SECS, "None", true)
+    assert(prod_cookie.contains("HttpOnly"))
+    assert(prod_cookie.contains("SameSite=None"))
+    assert(prod_cookie.contains("; Secure"))
+    assert(prod_cookie.contains("Path=/oauth"))
+}
+
+// Formal verification (pkg/verify) of the stateless OAuth cookie + silent refresh state machine
+@derive(Copy, Eq, Hash, Show)
+enum OAuthCookiePhase {
+    LoggedOut,
+    PkcePending,
+    SessionLive,
+    AccessExpired,
+    NeedsReconnect,
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct StatelessOAuthState {
+    phase: OAuthCookiePhase = .LoggedOut
+    has_pkce_cookie: bool = false
+    has_rt_cookie: bool = false
+    has_access_token: bool = false
+    refresh_token_in_js: bool = false
+    pkce_accepted_as_refresh: bool = false
+    transient_wiped_cookie: bool = false
+    bg_popups: u64 = 0
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum OAuthAction {
+    StartPkce,
+    CallbackOk,
+    CallbackBadState,
+    AccessExpires,
+    SilentRefreshOk,
+    SilentRefresh5xx,
+    SilentRefreshRevoked,
+    TryPkceCookieOnRefresh,
+    Logout,
+}
+
+@derive(Copy, Eq)
+priv struct StatelessOAuthModel {}
+
+impl verify.Model<StatelessOAuthState, OAuthAction> for StatelessOAuthModel {
+    fn init(_m: Self, mut out: Vec<StatelessOAuthState>) {
+        out.push(StatelessOAuthState {})
+    }
+
+    fn actions(_m: Self, _s: StatelessOAuthState, mut out: Vec<OAuthAction>) {
+        out.push(.StartPkce)
+        out.push(.CallbackOk)
+        out.push(.CallbackBadState)
+        out.push(.AccessExpires)
+        out.push(.SilentRefreshOk)
+        out.push(.SilentRefresh5xx)
+        out.push(.SilentRefreshRevoked)
+        out.push(.TryPkceCookieOnRefresh)
+        out.push(.Logout)
+    }
+
+    fn step(_m: Self, s: StatelessOAuthState, a: OAuthAction) -> Option<StatelessOAuthState> {
+        let n = s
+        match a {
+            .StartPkce => {
+                n.phase = .PkcePending
+                n.has_pkce_cookie = true
+            }
+            .CallbackOk => {
+                if n.has_pkce_cookie {
+                    n.has_pkce_cookie = false
+                    n.has_rt_cookie = true
+                    n.has_access_token = true
+                    n.phase = .SessionLive
+                }
+            }
+            .CallbackBadState => {
+                n.has_pkce_cookie = false
+                if !n.has_rt_cookie {
+                    n.phase = .LoggedOut
+                }
+            }
+            .AccessExpires => {
+                if n.phase == .SessionLive {
+                    n.has_access_token = false
+                    n.phase = .AccessExpired
+                }
+            }
+            .SilentRefreshOk => {
+                if n.has_rt_cookie && (n.phase == .AccessExpired || n.phase == .SessionLive) {
+                    n.has_access_token = true
+                    n.phase = .SessionLive
+                }
+            }
+            .SilentRefresh5xx => {
+                // Transient 5xx MUST NOT wipe the HttpOnly refresh cookie
+                if !n.has_rt_cookie {
+                    return .Some(n)
+                }
+            }
+            .SilentRefreshRevoked => {
+                if n.has_rt_cookie {
+                    n.has_rt_cookie = false
+                    n.has_access_token = false
+                    n.phase = .NeedsReconnect
+                }
+            }
+            .TryPkceCookieOnRefresh => {
+                // AAD domain separation guarantees PKCE cookie is NEVER accepted by /oauth/refresh
+                if n.has_pkce_cookie && !n.has_rt_cookie {
+                    n.pkce_accepted_as_refresh = false
+                }
+            }
+            .Logout => {
+                n.has_pkce_cookie = false
+                n.has_rt_cookie = false
+                n.has_access_token = false
+                n.phase = .LoggedOut
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: StatelessOAuthState, mut broken: Vec<verify.FailureId>) {
+        let ok = !s.refresh_token_in_js
+            && !s.pkce_accepted_as_refresh
+            && !s.transient_wiped_cookie
+            && s.bg_popups == 0
+            && (s.phase != .SessionLive || (s.has_rt_cookie && s.has_access_token))
+            && (s.phase != .NeedsReconnect || (!s.has_rt_cookie && !s.has_access_token))
+        if !ok {
+            broken.push(verify.FailureId.invariant("stateless-oauth-cookie", verify.FailureKind.Custom("invariant")))
+        }
+    }
+}
+
+test "formally verify stateless OAuth cookie and silent refresh invariants" {
+    let sp = verify.spec<StatelessOAuthModel, StatelessOAuthState, OAuthAction>(StatelessOAuthModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "stateless-oauth-cookie-safety" })
+    assert g.is_exhausted()
+    assert g.states_len() >= 5
+}

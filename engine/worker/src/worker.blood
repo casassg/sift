@@ -117,6 +117,7 @@ pub struct OAuthSession {
     pub email: str = ""
     pub expires_at: i64 = 0
     pub client_id: str = ""
+    pub oauth_base_url: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -127,6 +128,7 @@ pub struct WorkerOpenRequest {
     pub legacy_pending_sends: Vec<sift.PendingSend> = []
     pub legacy_oauth: Option<OAuthSession> = Option.None
     pub default_client_id: str = ""
+    pub default_oauth_base_url: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -138,6 +140,7 @@ pub struct WorkerOpenResult {
     pub pending_reconcile_count: u64 = 0
     pub live_session: bool = false
     pub client_id: str = ""
+    pub oauth_base_url: str = ""
     pub dirty: bool = false
 }
 
@@ -487,12 +490,18 @@ pub fn worker_open_impl(saved_db: [u8], init_json: [u8]) -> (WorkerHandle, Worke
     } else {
         req.default_client_id.clone()
     }
+    let eff_oauth_base = if !req.default_oauth_base_url.is_empty() {
+        req.default_oauth_base_url.clone()
+    } else {
+        oauth.oauth_base_url.clone()
+    }
     let sync_engine = SyncEngine {
         access_token: oauth.access_token.clone()
         refresh_token: oauth.refresh_token.clone()
         session_email: oauth.email.clone()
         token_expires_at: oauth.expires_at
         client_id: eff_client_id.clone()
+        oauth_base_url: eff_oauth_base.clone()
     }
     let live_session = !sync_engine.access_token.is_empty() &&
         (sync_engine.token_expires_at <= 0 || req.now_ms < sync_engine.token_expires_at)
@@ -516,6 +525,7 @@ pub fn worker_open_impl(saved_db: [u8], init_json: [u8]) -> (WorkerHandle, Worke
         pending_reconcile_count: pending
         live_session: live_session
         client_id: eff_client_id
+        oauth_base_url: eff_oauth_base
         dirty: dirty
     }
     (move w, move res)

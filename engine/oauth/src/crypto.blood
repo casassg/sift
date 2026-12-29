@@ -1,0 +1,254 @@
+namespace sift_oauth
+
+pub const AAD_PKCE_STATE: str = "sift-oauth-pkce-v1"
+pub const AAD_REFRESH_COOKIE: str = "sift-oauth-refresh-v1"
+pub const COOKIE_PKCE: str = "sift_oauth_pkce"
+pub const COOKIE_REFRESH: str = "sift_oauth_rt"
+pub const PKCE_MAX_AGE_SECS: i64 = 600
+pub const REFRESH_MAX_AGE_SECS: i64 = 15552000
+
+@derive(std.Json, Eq, Show)
+pub struct PkceCookiePayload {
+    pub state: str = ""
+    pub code_verifier: str = ""
+    pub issued_at_s: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RefreshCookiePayload {
+    pub refresh_token: str = ""
+    pub email: str = ""
+    pub issued_at_s: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SealError {
+    KeyInvalid,
+    CryptoFailed,
+    BadEncoding,
+    BadPayload,
+}
+
+/// Derive a 32-byte AES-256 key from any configured secret string using SHA-256.
+pub fn derive_cookie_key(secret: str) -> std.crypto.AesGcmKey fails { SealError } {
+    if secret.len() < 16 {
+        fail SealError.KeyInvalid
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(secret))
+    let raw: Vec<u8> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 32 {
+        raw.push(digest[i])
+        i += 1
+    }
+    try {
+        std.crypto.AesGcmKey.new(raw)?
+    } catch {
+        _ => fail SealError.KeyInvalid
+    }
+}
+
+/// Generate `n_bytes` of cryptographic randomness encoded as URL-safe base64 (no padding).
+pub fn random_token_b64url(n_bytes: u64) -> str needs { std.sys.Random } fails { SealError } {
+    let raw = try {
+        std.sys.Random.bytes(n_bytes)?
+    } catch {
+        _ => fail SealError.CryptoFailed
+    }
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// RFC 7636 S256 PKCE code_challenge = BASE64URL_NOPAD(SHA256(ASCII(code_verifier))).
+pub fn pkce_s256_challenge(code_verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(code_verifier))
+    let raw: Vec<u8> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 32 {
+        raw.push(digest[i])
+        i += 1
+    }
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// Constant-time equality for secret strings (states, tokens).
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+        i += 1
+    }
+    diff == 0u8
+}
+
+/// Seal plaintext JSON into `base64url(12-byte nonce || ciphertext || 16-byte GCM tag)`.
+pub fn seal_cookie(
+    key: std.crypto.AesGcmKey,
+    aad: str,
+    plain_json: str,
+) -> str needs { std.sys.Random } fails { SealError } {
+    let nonce = try {
+        std.sys.Random.bytes(12)?
+    } catch {
+        _ => fail SealError.CryptoFailed
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + plain_json.len() + 16)
+    out.push_bytes(nonce)
+    let aad_bytes = std.bytes.of_str(aad)
+    let plain_bytes = std.bytes.of_str(plain_json)
+    try {
+        key.seal(nonce, aad_bytes, plain_bytes, mut out)?
+    } catch {
+        _ => fail SealError.CryptoFailed
+    }
+    std.enc.base64_str(out, .UrlNoPad)
+}
+
+/// Open a sealed cookie string, verifying AAD and GCM authentication tag.
+pub fn open_cookie(
+    key: std.crypto.AesGcmKey,
+    aad: str,
+    cookie_val: str,
+) -> str fails { SealError } {
+    if cookie_val.is_empty() {
+        fail SealError.BadEncoding
+    }
+    let raw = try {
+        std.enc.base64_decode_vec_with(std.bytes.of_str(cookie_val), .UrlNoPad, .Strict)?
+    } catch {
+        _ => fail SealError.BadEncoding
+    }
+    if raw.len() < 12 + 16 {
+        fail SealError.BadEncoding
+    }
+    let nonce = raw.slice(0, 12)
+    let sealed = raw.slice(12, raw.len())
+    let aad_bytes = std.bytes.of_str(aad)
+    let plain = std.bytes.Bytes.with_capacity(sealed.len())
+    try {
+        key.open(nonce, aad_bytes, sealed, mut plain)?
+    } catch {
+        _ => fail SealError.CryptoFailed
+    }
+    try {
+        plain.to_str()?
+    } catch {
+        _ => fail SealError.BadPayload
+    }
+}
+
+/// Extract a named cookie value from an HTTP `Cookie` header.
+pub fn get_cookie(cookie_header: str, name: str) -> Option<str> {
+    if cookie_header.is_empty() || name.is_empty() {
+        return .None
+    }
+    let parts = cookie_header.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let pair = parts[i].trim()
+        let eq_pos = try { pair.find("=")? } catch { std.NotFound { .. } => pair.len() }
+        if eq_pos < pair.len() {
+            let k = pair[0..eq_pos].trim()
+            if k == name {
+                return .Some(pair[eq_pos + 1..pair.len()].trim().clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parse a URL query string (`a=1&b=2`) and return the percent-decoded value for `key`.
+pub fn get_query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() || key.is_empty() {
+        return .None
+    }
+    let pairs = query.split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs[i]
+        let eq_pos = try { pair.find("=")? } catch { std.NotFound { .. } => pair.len() }
+        let raw_k = if eq_pos < pair.len() { pair[0..eq_pos].clone() } else { pair.clone() }
+        let decoded_k = decode_form_component(raw_k)
+        if decoded_k == key {
+            let raw_v = if eq_pos < pair.len() { pair[eq_pos + 1..pair.len()].clone() } else { "" }
+            return .Some(decode_form_component(raw_v))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decode `application/x-www-form-urlencoded` component (`+` -> space, `%XX` -> byte).
+pub fn decode_form_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1
+        } else if b == 37u8 && i + 2 < s.len() {
+            let hi = hex_nibble(s.byte(i + 1))
+            let lo = hex_nibble(s.byte(i + 2))
+            if hi < 16u8 && lo < 16u8 {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    255u8
+}
+
+/// Percent-encode a single URL component.
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    move out
+}
+
+/// Build an `application/x-www-form-urlencoded` body from key/value pairs.
+pub fn encode_form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < pairs.len() {
+        if i > 0 { out.push("&") }
+        let (k, v) = pairs[i]
+        std.url.encode_component(mut out, k)
+        out.push("=")
+        std.url.encode_component(mut out, v)
+        i += 1
+    }
+    move out
+}
+
+/// Build a `Set-Cookie` header value with HttpOnly and appropriate SameSite/Secure flags.
+pub fn format_set_cookie(
+    name: str,
+    value: str,
+    max_age_secs: i64,
+    same_site: str,
+    secure: bool,
+) -> str {
+    let h = "${name}=${value}; Path=/oauth; HttpOnly; Max-Age=${max_age_secs}; SameSite=${same_site}"
+    if secure {
+        h.push("; Secure")
+    }
+    move h
+}

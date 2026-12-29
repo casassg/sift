@@ -1,0 +1,84 @@
+namespace sift_oauth
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { return fallback.clone() }
+    move v
+}
+
+fn parse_origins(raw: str) -> Vec<str> {
+    let parts = raw.split(",")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let trimmed = parts[i].trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+        i += 1
+    }
+    move out
+}
+
+fn load_config_from_env() -> (OAuthConfig, std.crypto.AesGcmKey) needs { std.sys.Env, std.sys.Stdio } fails { SealError } {
+    let port_str = env_or("PORT", "8787")
+    let port_u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 8787u64
+    }
+    let port = if port_u64 > 0 && port_u64 <= 65535 { port_u64.to_u16() } else { 8787u16 }
+
+    let client_id = env_or("SIFT_OAUTH_CLIENT_ID", "")
+    let client_secret = env_or("SIFT_OAUTH_CLIENT_SECRET", "")
+    let cookie_secret = env_or("SIFT_OAUTH_COOKIE_KEY", "")
+    let public_url = env_or("SIFT_OAUTH_PUBLIC_URL", "http://localhost:${port}")
+    let app_url = env_or("SIFT_APP_URL", "https://gerard.space/sift/")
+    let origins_raw = env_or("SIFT_ALLOWED_ORIGINS", "https://gerard.space,http://localhost:4173")
+    let insecure_local = env_or("SIFT_OAUTH_INSECURE_LOCAL", "0") == "1"
+
+    if client_id.is_empty() || client_secret.is_empty() || cookie_secret.len() < 16 {
+        std.sys.Stdio.eprintln("sift_oauth: required env vars: SIFT_OAUTH_CLIENT_ID, SIFT_OAUTH_CLIENT_SECRET, SIFT_OAUTH_COOKIE_KEY (>=16 chars)")
+        fail SealError.KeyInvalid
+    }
+
+    let key = derive_cookie_key(cookie_secret)?
+    let cfg = OAuthConfig {
+        port: port,
+        client_id: client_id,
+        client_secret: client_secret,
+        public_url: public_url,
+        app_url: app_url,
+        allowed_origins: parse_origins(origins_raw),
+        secure_cookies: !insecure_local,
+    }
+    (move cfg, key)
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let loaded = try {
+            load_config_from_env()?
+        } catch {
+            SealError.KeyInvalid | SealError.CryptoFailed | SealError.BadEncoding | SealError.BadPayload => return 2u8
+        }
+        let (cfg, key) = loaded
+        let port = cfg.port
+        std.sys.Stdio.eprintln("sift_oauth listening on :${port} (stateless AES-256-GCM HttpOnly cookies)")
+        provide { OAuthApp(move cfg, key) } {
+            try {
+                http.serve(port)?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("sift_oauth: I/O error")
+                    1u8
+                }
+                _err => {
+                    std.sys.Stdio.eprintln("sift_oauth: route conflict")
+                    1u8
+                }
+            }
+        }
+    }
+}

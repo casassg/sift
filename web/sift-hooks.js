@@ -14,8 +14,8 @@
  * - `modal`: `<dialog>.showModal()` + top-layer exit animation fallback
  */
 
-import { SIFT_CONFIG } from './config.js?v=21';
-import { authorizeGmail } from './gmail-auth.js?v=21';
+import { SIFT_CONFIG } from './config.js?v=22';
+import { authorizeGmail } from './gmail-auth.js?v=22';
 
 const LEGACY_STATE_KEY = 'sift_blood_state_v5';
 const LEGACY_SYNC_KEY = 'sift_gmail_sync_state_v1';
@@ -39,8 +39,20 @@ let workerReadyPromise = null;
 let currentMeta = { gmail_connected: false, account_email: '' };
 let bloodLiveSession = false;
 let bloodClientId = SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '';
+let bloodOAuthBaseUrl = '';
 let pendingSwipeSnooze = null;
 let authInFlight = false;
+
+function resolveDefaultOAuthBaseUrl() {
+  try {
+    const q = new URLSearchParams(window.location.search).get('oauth');
+    if (q && /^https?:\/\//i.test(q.trim())) return q.trim().replace(/\/+$/, '');
+  } catch {}
+  const meta = document.querySelector('meta[name="sift-oauth-url"]')?.content?.trim();
+  if (meta && /^https?:\/\//i.test(meta)) return meta.replace(/\/+$/, '');
+  const cfg = (SIFT_CONFIG.DEFAULT_OAUTH_BASE_URL || '').trim();
+  return cfg ? cfg.replace(/\/+$/, '') : '';
+}
 
 function cacheOpenThreadBodies(snapshot) {
   const th = snapshot?.open_thread;
@@ -100,6 +112,7 @@ function readLegacyLocalStorage() {
       legacyPendingSends: Array.isArray(sends) ? sends : [],
       legacyOAuth,
       defaultClientId: SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '',
+      defaultOAuthBaseUrl: resolveDefaultOAuthBaseUrl(),
     };
   } catch {
     return {
@@ -108,6 +121,7 @@ function readLegacyLocalStorage() {
       legacyPendingSends: [],
       legacyOAuth: null,
       defaultClientId: SIFT_CONFIG.DEFAULT_GMAIL_CLIENT_ID || '',
+      defaultOAuthBaseUrl: resolveDefaultOAuthBaseUrl(),
     };
   }
 }
@@ -172,6 +186,10 @@ async function handleGmailAuthorize(clientId, source) {
       const res = await workerRpc('syncNow', { pull: true, full_archive: true, silent: false });
       pushToBlood('gmail_result', { ok: true, source, email: currentMeta.account_email, error_msg: '' });
       pushToBlood('toast', res?.pushed > 0 ? `Synced ${res.pushed} change${res.pushed === 1 ? '' : 's'} to Gmail` : 'Gmail is up to date');
+      return;
+    }
+    if (bloodOAuthBaseUrl) {
+      window.location.assign(`${bloodOAuthBaseUrl}/oauth/start`);
       return;
     }
     const auth = await authorizeGmail(cid, {
@@ -555,7 +573,7 @@ window.__bw_hooks = {
   'sift-host': {
     mounted(_el, ctx) {
       hostCtx = ctx;
-      worker = new Worker('./mailbox-worker.js?v=21');
+      worker = new Worker('./mailbox-worker.js?v=22');
       worker.addEventListener('message', (event) => {
         const msg = event.data || {};
         if (msg.event) {
@@ -605,10 +623,18 @@ window.__bw_hooks = {
         currentMeta = res.meta || currentMeta;
         bloodLiveSession = Boolean(res.live_session);
         if (res.client_id) bloodClientId = res.client_id;
+        if (res.oauth_base_url) bloodOAuthBaseUrl = res.oauth_base_url;
         await workerRpc('syncEvent', {
           kind: 'start',
           visible: document.visibilityState !== 'hidden',
         });
+        if (bloodOAuthBaseUrl && window.location.hash.includes('oauth=')) {
+          const hash = window.location.hash;
+          try { window.history.replaceState(null, '', window.location.pathname + window.location.search); } catch {}
+          if (hash.includes('oauth=ok')) {
+            workerRpc('syncNow', { pull: true, full_archive: true, silent: false }).catch(() => {});
+          }
+        }
 
         let prefs = null;
         try { prefs = res.prefs_json ? JSON.parse(res.prefs_json) : null; } catch {}
@@ -868,7 +894,7 @@ window.__bw_hooks = {
 
 // Load blood-dom microkernel only after hooks are registered synchronously.
 try {
-  await import('./vendor/blood-dom.min.js?v=21');
+  await import('./vendor/blood-dom.min.js?v=22');
 } catch (err) {
   console.error('Failed to load blood-dom microkernel:', err);
   window.__siftShowBootError?.(err);
